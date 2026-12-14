@@ -117,3 +117,9 @@ python -m pytest tests -q
 - **CUIT o nombre coincidente:** se admite hasta 60 días fuera de la tolerancia habitual del concepto.
 - **Corte de fecha:** se concilia hasta el último día común; el saldo del banco se recalcula a esa fecha.
 - **Saldos iniciales:** la diferencia que ya traían el banco y el Mayor al abrir se muestra aparte.
+
+### Pantalla de revisión de MÚLTIPLES (pestaña Corregir)
+Tabla con categoría (traspasos propios, sueldos, impuestos/ARCA, cobros, pagos), candidato sugerido y días de
+diferencia. Filtros por categoría, tipo, mes, texto y días; selección múltiple; aceptar el sugerido o marcar
+"sin contraparte" en lote; detalle de una fila para elegir otro movimiento; exportación a Excel. Cada decisión
+queda en feedback y el cuadro se recalcula al instante, sin volver a subir los archivos.

@@ -29,6 +29,7 @@ import excel_export
 import feedback as fb
 import historial as hist
 import notas as nt
+import revision as rv
 from datetime import date as _date_cls
 
 st.set_page_config(page_title="Conciliación Bancaria WLG", layout="wide", page_icon="🏦")
@@ -80,6 +81,18 @@ if st.session_state.get('authentication_status') is False:
 elif st.session_state.get('authentication_status') is None:
     st.warning('Ingresá tu usuario y contraseña para continuar.')
     st.stop()
+
+def _recalcular():
+    """Vuelve a correr el motor con las decisiones recién guardadas (sin volver a subir archivos)."""
+    viejo = st.session_state.resultado
+    inp = viejo['_inputs']
+    nuevo = motor.conciliar(inp['mayor'], inp['extracto'], inp['saldo'],
+                            feedback_reglas=fb.reglas_desde_feedback(), cruces_historicos=inp['hist'],
+                            fecha_corte=inp['corte'], saldos_iniciales=inp['saldos_iniciales'])
+    for k in ('_diag_dp', '_pend_sap', '_pend_bco', '_mayor_base', '_avisos', '_inputs'):
+        nuevo[k] = viejo.get(k)
+    st.session_state.resultado = nuevo
+
 
 # ══════════════════════════════════════════════════════════════════════
 # ESTADO DE SESIÓN
@@ -182,6 +195,10 @@ with tab_cargar:
             resultado['_pend_sap']  = len(pend_sap)
             resultado['_pend_bco']  = len(pend_bco)
             resultado['_mayor_base'] = mayor
+            resultado['_inputs'] = dict(mayor=mayor_completo, extracto=extracto_completo, saldo=saldo_usar,
+                                        corte=corte, hist=historico,
+                                        saldos_iniciales=(getattr(extracto, 'saldo_inicial', None),
+                                                          getattr(mayor, 'saldo_apertura', None)))
             st.session_state.resultado = resultado
             st.session_state.banco_nombre = banco_nombre
             st.session_state.usuario = _usuario_logueado
@@ -542,66 +559,112 @@ with tab_corregir:
 
         usuario = _usuario_logueado
 
-        # ── A. Resolver MÚLTIPLES: asignar manualmente o confirmar sin cruce ──
+        # ── A. Resolver MÚLTIPLES: revisión en tabla + acciones en lote ──
         st.markdown("### 1. Casos MÚLTIPLES sin decidir")
-        mult = [(s, r['cruces'][s['idx']]) for s in r['mayor']
-                if s['idx'] in r['cruces'] and r['cruces'][s['idx']]['nivel'] in ('MULTIPLES', 'DP_MULTIPLES')]
+        filas_all = rv.filas_multiples(r, r['sap_key_fn'], r['bco_key_fn'])
+        n_dp_mult = sum(1 for v in r['cruces'].values() if v['nivel'] == 'DP_MULTIPLES')
 
-        if not mult:
+        if not filas_all and not n_dp_mult:
             st.success("No hay MÚLTIPLES pendientes de decisión.")
-        for s, info in mult:
-            with st.expander(f"{s['ndoc']} · {s['fecha']} · ${s['importe']:,.2f} · {s['nombre'] or s['comentario']}"):
+        if filas_all:
+            st.caption("Revisá en tabla, filtrá, seleccioná filas y decidí en lote. "
+                       "Cada decisión queda registrada y se aplica al instante.")
+            f1, f2, f3, f4 = st.columns([2, 1, 1, 2])
+            with f1:
+                cat_sel = st.multiselect("Categoría", rv.CATEGORIAS, key="rv_cat")
+            with f2:
+                tipo_sel = st.multiselect("Tipo", sorted({f['Tipo'] for f in filas_all}), key="rv_tipo")
+            with f3:
+                mes_sel = st.multiselect("Mes", sorted({f['Mes'] for f in filas_all}), key="rv_mes")
+            with f4:
+                txt_sel = st.text_input("Buscar (Nº, descripción, banco)", key="rv_txt")
+            g1, g2 = st.columns(2)
+            with g1:
+                max_d = st.slider("Solo sugeridos a ≤ N días de la fecha SAP (0 = sin límite)", 0, 60, 0, key="rv_dias")
+            with g2:
+                un_cand = st.checkbox("Solo casos con un único candidato", key="rv_unico")
+            filas = rv.filtrar(filas_all, cat_sel, tipo_sel, mes_sel, txt_sel,
+                               max_dias=max_d if max_d else None, solo_un_candidato=un_cand)
+
+            resumen = pd.DataFrame(filas_all).groupby('Categoría').size().rename('Casos').reset_index() \
+                if filas_all else None
+            st.caption(f"{len(filas)} de {len(filas_all)} casos con los filtros actuales. Por categoría: "
+                       + " · ".join(f"{a}: {b}" for a, b in zip(resumen['Categoría'], resumen['Casos'])))
+
+            cols_vis = ['Categoría', 'Tipo', 'Nº SAP', 'Fecha', 'Importe', 'Descripción',
+                        'Candidatos', 'Sugerido (banco)', 'Días', 'Por qué']
+            df_rv = pd.DataFrame(filas)[cols_vis] if filas else pd.DataFrame(columns=cols_vis)
+            evento = st.dataframe(df_rv, hide_index=True, width='stretch', on_select='rerun',
+                                  selection_mode='multi-row', key='rv_tabla',
+                                  column_config={'Importe': st.column_config.NumberColumn(format="$ %.2f"),
+                                                 'Fecha': st.column_config.DateColumn(format="DD/MM/YYYY")})
+            sel = [filas[i] for i in evento.selection.rows] if filas else []
+
+            a1, a2, a3 = st.columns(3)
+            if a1.button(f"✅ Aceptar sugerido ({len(sel)} seleccionadas)", disabled=not sel, type="primary",
+                         key="rv_acept_sel"):
+                ok_, omit = rv.aceptar_lote(sel, fb, usuario)
+                _recalcular()
+                st.session_state['rv_msg'] = f"Aceptadas {ok_}. Omitidas por compartir el mismo movimiento de banco: {len(omit)}."
+                st.rerun()
+            if a2.button(f"🚫 Sin contraparte ({len(sel)} seleccionadas)", disabled=not sel, key="rv_desc_sel"):
+                n = rv.descartar_lote(sel, fb, usuario)
+                _recalcular()
+                st.session_state['rv_msg'] = f"{n} casos confirmados sin contraparte."
+                st.rerun()
+            with a3:
+                conf = st.checkbox(f"Confirmo aceptar el sugerido en las {len(filas)} filtradas", key="rv_conf")
+                if st.button("✅✅ Aceptar todas las filtradas", disabled=not (conf and filas), key="rv_acept_todas"):
+                    ok_, omit = rv.aceptar_lote(filas, fb, usuario)
+                    _recalcular()
+                    st.session_state['rv_msg'] = f"Aceptadas {ok_}. Omitidas por compartir el mismo movimiento de banco: {len(omit)}."
+                    st.rerun()
+            if st.session_state.get('rv_msg'):
+                st.success(st.session_state.pop('rv_msg'))
+            if filas:
+                buf_rv = io.BytesIO()
+                pd.DataFrame(filas)[cols_vis].to_excel(buf_rv, index=False, sheet_name='MULTIPLES')
+                st.download_button("⬇️ Exportar lo filtrado (Excel)", buf_rv.getvalue(),
+                                   file_name="multiples_filtrados.xlsx", key="rv_export")
+
+            # Detalle de una sola fila seleccionada: elegir otro candidato del banco
+            if len(sel) == 1:
+                f = sel[0]
+                s = next(x for x in r['mayor'] if x['idx'] == f['_sidx'])
+                info = r['cruces'][s['idx']]
+                st.markdown(f"**Detalle de {s['ndoc']} · {s['fecha']:%d/%m/%Y} · ${s['importe']:,.2f}** — elegí otro movimiento si el sugerido no es")
+                cands = [e for e in info.get('candidatos', []) if (e['importe'] > 0) == (s['importe'] > 0)] or \
+                        [e for e in r['extracto'] if not e['gasto'] and abs(abs(e['importe']) - abs(s['importe'])) < 1.0]
+                opciones = {f"{e['fecha']:%d/%m/%Y} · ${e['importe']:,.2f} · {e['concepto'][:70]}": e for e in cands}
+                el = st.selectbox("Movimiento del banco", ["-- elegir --"] + list(opciones), key=f"rv_det_{s['idx']}")
+                mot = st.text_input("¿Por qué? (queda registrado)", key=f"rv_mot_{s['idx']}")
+                if st.button("Confirmar este cruce", disabled=el == "-- elegir --", key=f"rv_ok_{s['idx']}"):
+                    e = opciones[el]
+                    fb.registrar_correccion(tipo='cruce_manual', sap_key=r['sap_key_fn'](s), bco_key=r['bco_key_fn'](e),
+                                            sap_desc=s['nombre'] or s['comentario'], bco_desc=e['concepto'],
+                                            motivo_operador=mot, usuario=usuario)
+                    _recalcular()
+                    st.rerun()
+
+        # DP con varias combinaciones posibles: se resuelven de a uno
+        for s in [x for x in r['mayor'] if r['cruces'].get(x['idx'], {}).get('nivel') == 'DP_MULTIPLES']:
+            info = r['cruces'][s['idx']]
+            with st.expander(f"DP · {s['ndoc']} · {s['fecha']} · ${s['importe']:,.2f} — varias combinaciones posibles"):
                 st.caption(info['motivo'])
-                imp_abs = round(abs(s['importe']), 2)
-                if info['nivel'] == 'DP_MULTIPLES':
-                    combos = info.get('candidatos', [])
-                    opc_dp = {" + ".join(f"{e['fecha']:%d/%m} ${e['importe']:,.2f}" for e in c): c for c in combos}
-                    el_dp = st.selectbox("¿Qué combinación de acreditaciones es la correcta?",
-                                          ["-- elegir --"] + list(opc_dp), key=f"seldp_{s['idx']}")
-                    mot_dp = st.text_input("¿Por qué? (queda registrado)", key=f"motdp_{s['idx']}")
-                    if st.button("✅ Confirmar combinación", key=f"btn_dp_{s['idx']}", disabled=el_dp == "-- elegir --"):
-                        c = opc_dp[el_dp]
-                        fb.registrar_correccion(
-                            tipo='cruce_manual', sap_key=r['sap_key_fn'](s),
-                            bco_key=r['bco_key_fn'](c[0]), bco_keys=[r['bco_key_fn'](e) for e in c],
-                            sap_desc=s['nombre'] or s['comentario'], bco_desc=f"{len(c)} acreditaciones",
-                            motivo_operador=mot_dp, usuario=usuario)
-                        st.success("Guardado. Se aplicará en la próxima conciliación.")
-                    candidatos = []
-                else:
-                    candidatos = [e for e in info.get('candidatos', [])
-                                  if (e['importe'] > 0) == (s['importe'] > 0)] or \
-                                 [e for e in r['extracto']
-                                  if not e['gasto'] and abs(abs(e['importe']) - imp_abs) < 1.0]
-                if candidatos:
-                    opciones = {f"{e['fecha']} · ${e['importe']:,.2f} · {e['concepto'][:60]}": e
-                                for e in candidatos}
-                    elegido = st.selectbox(
-                        "¿Cuál es el movimiento banco correcto?",
-                        options=["-- elegir --"] + list(opciones.keys()),
-                        key=f"sel_{s['idx']}"
-                    )
-                    motivo = st.text_input("¿Por qué? (queda registrado)", key=f"mot_{s['idx']}")
-                    col_a, col_b = st.columns(2)
-                    if col_a.button("✅ Confirmar este cruce", key=f"btn_ok_{s['idx']}",
-                                     disabled=elegido == "-- elegir --"):
-                        e = opciones[elegido]
-                        fb.registrar_correccion(
-                            tipo='cruce_manual',
-                            sap_key=r['sap_key_fn'](s), bco_key=r['bco_key_fn'](e),
-                            sap_desc=s['nombre'] or s['comentario'], bco_desc=e['concepto'],
-                            motivo_operador=motivo, usuario=usuario,
-                        )
-                        st.success("Guardado. Se aplicará en la próxima conciliación.")
-                if st.button("🚫 No tiene contraparte (confirmar sin cruce)", key=f"btn_no_{s['idx']}"):
-                    motivo2 = st.session_state.get(f"mot_{s['idx']}", "")
+                combos = info.get('candidatos', [])
+                opc_dp = {" + ".join(f"{e['fecha']:%d/%m} ${e['importe']:,.2f}" for e in c): c for c in combos}
+                el_dp = st.selectbox("¿Qué combinación de acreditaciones es la correcta?",
+                                      ["-- elegir --"] + list(opc_dp), key=f"seldp_{s['idx']}")
+                mot_dp = st.text_input("¿Por qué? (queda registrado)", key=f"motdp_{s['idx']}")
+                if st.button("✅ Confirmar combinación", key=f"btn_dp_{s['idx']}", disabled=el_dp == "-- elegir --"):
+                    c = opc_dp[el_dp]
                     fb.registrar_correccion(
-                        tipo='sin_cruce_confirmado',
-                        sap_key=r['sap_key_fn'](s),
-                        sap_desc=s['nombre'] or s['comentario'],
-                        motivo_operador=motivo2, usuario=usuario,
-                    )
-                    st.success("Guardado como confirmado sin contraparte.")
+                        tipo='cruce_manual', sap_key=r['sap_key_fn'](s),
+                        bco_key=r['bco_key_fn'](c[0]), bco_keys=[r['bco_key_fn'](e) for e in c],
+                        sap_desc=s['nombre'] or s['comentario'], bco_desc=f"{len(c)} acreditaciones",
+                        motivo_operador=mot_dp, usuario=usuario)
+                    _recalcular()
+                    st.rerun()
 
         st.divider()
 
