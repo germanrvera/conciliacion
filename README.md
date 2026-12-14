@@ -123,3 +123,9 @@ Tabla con categoría (traspasos propios, sueldos, impuestos/ARCA, cobros, pagos)
 diferencia. Filtros por categoría, tipo, mes, texto y días; selección múltiple; aceptar el sugerido o marcar
 "sin contraparte" en lote; detalle de una fila para elegir otro movimiento; exportación a Excel. Cada decisión
 queda en feedback y el cuadro se recalcula al instante, sin volver a subir los archivos.
+
+## Asistente de carga y resumen de cierre
+- Al subir los dos archivos se muestra qué se leyó (movimientos, rango de fechas, saldos iniciales, día de corte) y se bloquea
+  "Hacer conciliación" si algo es claramente erróneo (archivo vacío o períodos que no se superponen). Las diferencias de fechas o de saldos
+  iniciales se avisan sin bloquear. Lógica en `previa.py` (testeada en `tests/test_previa.py`).
+- Barra de progreso de 3 pasos y, en "Cerrar período", un resumen de lo que se arrastra al mes siguiente (abiertas SAP/banco, múltiples sin resolver, gastos sin contabilizar).

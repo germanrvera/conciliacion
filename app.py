@@ -30,6 +30,7 @@ import feedback as fb
 import historial as hist
 import notas as nt
 import revision as rv
+import previa
 from datetime import date as _date_cls
 
 st.set_page_config(page_title="Conciliación Bancaria WLG", layout="wide", page_icon="🏦")
@@ -124,22 +125,60 @@ with tab_cargar:
     with col2:
         archivo_extracto = st.file_uploader("EXTRACTO (extracto del banco, .csv o .xlsx)", type=['csv', 'xlsx'])
 
-    # Auto-leer saldo de cierre desde el extracto (última fila con saldo != 0)
+    # ── Previsualización: se lee una vez por archivo y se muestra lo leído antes de conciliar ──
     _saldo_auto = 0.0
-    if archivo_extracto:
-        _cache_key = f"saldo_auto_{archivo_extracto.name}_{archivo_extracto.size}"
-        if _cache_key not in st.session_state:
+    _previa = None
+    if archivo_mayor and archivo_extracto:
+        _pk = f"previa_{archivo_mayor.name}_{archivo_mayor.size}_{archivo_extracto.name}_{archivo_extracto.size}"
+        if _pk not in st.session_state:
+            _av = []
             try:
-                _ext_preview = motor.leer_extracto(archivo_extracto)
+                archivo_mayor.seek(0)
+                _m = motor.leer_mayor(archivo_mayor, avisos=_av)
                 archivo_extracto.seek(0)
-                _sc = getattr(_ext_preview, 'saldo_cierre', None)
-                st.session_state[_cache_key] = _sc if _sc else next(
-                    (e['saldo'] for e in reversed(_ext_preview) if e.get('saldo', 0) != 0),
-                    0.0
-                )
-            except Exception:
-                st.session_state[_cache_key] = 0.0
-        _saldo_auto = st.session_state[_cache_key]
+                _e = motor.leer_extracto(archivo_extracto, banco='Credicoop', avisos=_av)
+                st.session_state[_pk] = dict(previa=previa.resumen_lectura(_m, _e), avisos=_av,
+                                             saldo=getattr(_e, 'saldo_cierre', None) or 0.0, error=None)
+            except Exception as ex:
+                st.session_state[_pk] = dict(previa=None, avisos=_av, saldo=0.0, error=str(ex))
+        _info = st.session_state[_pk]
+        _previa = _info['previa']
+        _saldo_auto = _info['saldo']
+        archivo_mayor.seek(0)
+        archivo_extracto.seek(0)
+
+    _paso = 1 + bool(archivo_mayor and archivo_extracto) + bool(st.session_state.resultado)
+    st.progress(min(_paso, 3) / 3, text=["Paso 1 de 3: cargá los dos archivos",
+                                         "Paso 2 de 3: revisá lo leído y conciliá",
+                                         "Paso 3 de 3: resolvé lo pendiente y descargá"][min(_paso, 3) - 1])
+
+    if archivo_mayor and archivo_extracto:
+        if _info['error']:
+            st.error(f"No se pudieron leer los archivos: {_info['error']}")
+        elif _previa:
+            st.markdown("**Esto es lo que se leyó** (confirmá que son los archivos correctos):")
+            pm, pe = _previa['mayor'], _previa['extracto']
+            fm = lambda d: f"{d:%d/%m/%Y}" if d else "—"
+            c1, c2 = st.columns(2)
+            c1.metric("Mayor SAP", f"{pm['n']:,} movimientos", f"{fm(pm['desde'])} → {fm(pm['hasta'])}", delta_color="off")
+            c2.metric("Extracto banco", f"{pe['n']:,} movimientos", f"{fm(pe['desde'])} → {fm(pe['hasta'])}", delta_color="off")
+            if pm['apertura'] is not None or pe['saldo_inicial'] is not None:
+                st.caption(
+                    f"Saldo inicial: Mayor {'${:,.2f}'.format(pm['apertura']) if pm['apertura'] is not None else 'n/d'} · "
+                    f"banco {'${:,.2f}'.format(pe['saldo_inicial']) if pe['saldo_inicial'] is not None else 'n/d'}"
+                    + (f" · se concilia hasta el {_previa['corte']:%d/%m/%Y}" if _previa['corte'] else ""))
+            for t in _previa['errores']:
+                st.error(t)
+            for t in _previa['alertas']:
+                st.warning(t)
+            _av_otros = [a for a in _info['avisos'] if 'leídos' not in a]
+            if _av_otros:
+                with st.expander(f"Avisos de lectura ({len(_av_otros)})"):
+                    for a in _av_otros:
+                        st.write("• " + a)
+            if not _previa['errores'] and not _previa['alertas']:
+                st.success("Los archivos se leyeron bien y los períodos coinciden.")
+    _bloquear = bool(_previa and _previa['errores'])
 
     col3, col4 = st.columns(2)
     with col3:
@@ -159,7 +198,7 @@ with tab_cargar:
              "se deja afuera y el saldo del banco se calcula a esa fecha.")
 
     if st.button("🔄 Hacer conciliación", type="primary",
-                  disabled=not (archivo_mayor and archivo_extracto)):
+                  disabled=not (archivo_mayor and archivo_extracto) or _bloquear):
         with st.spinner("Cruzando movimientos..."):
             avisos_lectura = []
             mayor    = motor.leer_mayor(archivo_mayor, avisos=avisos_lectura)
@@ -275,6 +314,20 @@ with tab_resultado:
             periodos_guardados = hist.listar_periodos()
             if periodos_guardados:
                 st.caption(f"Períodos ya cerrados: {', '.join(periodos_guardados)}")
+
+            _pc = previa.plan_cierre(r)
+            st.markdown("**Qué se lleva al próximo período**")
+            q1, q2, q3 = st.columns(3)
+            q1.metric("SAP abiertas", _pc['sap_pend'], f"${_pc['sap_importe']:,.2f}", delta_color="off")
+            q2.metric("Banco abiertos", _pc['bco_pend'], f"${_pc['bco_importe']:,.2f}", delta_color="off")
+            q3.metric("Sin resolver (múltiples)", _pc['multiples'], delta_color="off")
+            if _pc['multiples']:
+                st.warning(f"Hay {_pc['multiples']} partidas MÚLTIPLES sin resolver: se cerrarían como pendientes. "
+                           "Conviene resolverlas en la pestaña Corregir antes de cerrar.")
+            if not _pc['cuadra']:
+                st.warning(f"El cuadro no cierra: diferencia sin explicar ${_pc['dif_sin_explicar']:,.2f}.")
+            if _pc['gastos_nc']:
+                st.caption(f"Gastos bancarios sin contabilizar en SAP: ${_pc['gastos_nc']:,.2f} (se arrastran como pendientes del banco).")
 
             from datetime import date as _date
             _hoy = _date.today()
