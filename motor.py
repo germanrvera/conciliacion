@@ -32,6 +32,8 @@ from itertools import combinations
 
 TOL_IMPORTE = 0.01        # tolerancia de importe para cruces automáticos
 UMBRAL_AMBIGUEDAD = 0.88  # competidor con puntaje >= 88% del mejor => ambiguo
+VENTANA_NOMBRE = 60       # días admitidos fuera de tolerancia si coincide CUIT o nombre
+UMBRAL_NOMBRE = 0.5       # similitud mínima de nombre para esa ventana ampliada
 
 # Niveles que NO son cruce con banco y deben quedar en el cuadro como pendientes
 NIVELES_PENDIENTES = ('MULTIPLES', 'DP_MULTIPLES', 'REVERSION', 'SIN_CRUCE_CONFIRMADO')
@@ -44,7 +46,12 @@ def parse_num(s):
     """Convierte importes en formato AR ('1.234,56'), US ('1,234.56') o simple."""
     if s is None:
         return 0.0
-    s = str(s).strip().replace(' ', '').replace('$', '').replace('\xa0', '')
+    if isinstance(s, bool):
+        return 0.0
+    if isinstance(s, (int, float)):
+        return float(s)
+    s = re.sub(r'(?i)\b(ars|usd|u\$s|eur)\b', '', str(s))
+    s = s.strip().replace(' ', '').replace('$', '').replace('\xa0', '')
     if s in ('', '-', 'None', 'nan'):
         return 0.0
     neg = False
@@ -80,7 +87,9 @@ def detectar_formato_fechas(textos):
     """Devuelve 'dmy', 'mdy' o 'ambiguo' para fechas con barras."""
     a_gt12 = b_gt12 = False
     for t in textos:
-        m = re.match(r'^\s*(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})', str(t))
+        if not isinstance(t, str):
+            continue
+        m = re.match(r'^\s*(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})', t)
         if not m:
             continue
         a, b = int(m.group(1)), int(m.group(2))
@@ -94,6 +103,14 @@ def detectar_formato_fechas(textos):
 
 
 def parse_fecha(s, formato='dmy'):
+    if isinstance(s, datetime):
+        return s.date()
+    if isinstance(s, date):
+        return s
+    if isinstance(s, float) and s == int(s):
+        s = int(s)
+    if isinstance(s, int):
+        s = str(s)
     s = str(s).strip()
     if not s:
         return None
@@ -155,6 +172,52 @@ def _leer_texto(src):
     return content.decode('latin-1', errors='replace'), 'latin-1'
 
 
+def _bytes_de(src):
+    if hasattr(src, 'read'):
+        content = src.read()
+        if hasattr(src, 'seek'):
+            try:
+                src.seek(0)
+            except Exception:
+                pass
+        return content
+    with open(src, 'rb') as f:
+        return f.read()
+
+
+def _filas_xlsx(content):
+    import io
+    from openpyxl import load_workbook
+    wb = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+    ws = max(wb.worksheets, key=lambda w: (w.max_row or 0))
+    filas = [['' if c is None else c for c in row] for row in ws.iter_rows(values_only=True)]
+    return filas, f'xlsx hoja {ws.title}'
+
+
+def _cargar_filas(src):
+    """Devuelve (filas, descripción). Acepta CSV (cualquier encoding/separador) o XLSX."""
+    content = _bytes_de(src)
+    if isinstance(content, str):
+        filas, _ = _filas_csv(content)
+        return filas, 'str'
+    if content[:2] == b'PK':
+        return _filas_xlsx(content)
+    texto, enc = _leer_texto(__import__('io').BytesIO(content))
+    filas, _ = _filas_csv(texto)
+    return filas, enc
+
+
+def _vacia(f):
+    return all(str(x).strip() == '' for x in f)
+
+
+def _cel(f, i):
+    if i is None or i >= len(f):
+        return ''
+    v = f[i]
+    return v.strip() if isinstance(v, str) else v
+
+
 def _filas_csv(texto):
     lineas = [l for l in texto.splitlines()]
     muestra = '\n'.join(lineas[:20])
@@ -194,7 +257,7 @@ GASTOS_COMUNES = [
     (r'sircreb|ingresos brutos|\biibb\b|percepcion.*brutos|perc\.? ?iibb', 'IIBB/SIRCREB'),
     (r'ley 25\.?413|impuesto ley 25|imp\.? ?(s/|sobre )?(deb|cred)|impuesto.*(debitos|creditos)'
      r'|ali gral s/(debitos|creditos)|imp\.? ?deb\.? ?cred', 'Imp.Ley25.413'),
-    (r'(echq|echeq).*comis|comision|com\.? (mant|transf|cheq|serv)', 'Comisión bancaria'),
+    (r'(echq|echeq).*comis|comision|com\.? (mant|transf|cheq|serv)|^com\.? ?p/', 'Comisión bancaria'),
     (r'mantenimiento|mant\.? ?(de )?cta|cargo (por )?servicio|paquete', 'Mantenimiento de cuenta'),
     (r'^debito gestion de documentos', 'Gtos gestión docs'),
     (r'interes(es)? (deudor|por descubierto|sobregiro|acuerdo)|intereses s/saldo deudor', 'Intereses'),
@@ -219,7 +282,7 @@ _PERFIL_ACTIVO = {'gastos': GASTOS_COMUNES}
 def es_gasto(concepto, perfil=None):
     c = str(concepto).lower()
     # Las transferencias/cheques nunca son gasto aunque mencionen "comisión"
-    if re.search(r'transf|echq rec|deposito|acreditac', c) and not re.search(r'comis|iva|imp', c):
+    if re.search(r'transf|echq rec|deposito|acreditac', c) and not re.search(r'comis|iva|imp|^com\.? ?p/', c):
         return None
     patrones = (perfil or _PERFIL_ACTIVO)['gastos']
     for pat, tipo in patrones:
@@ -303,12 +366,19 @@ def _num_doc(ndoc):
 # ══════════════════════════════════════════════════════════════════════
 # LECTURA DE ARCHIVOS
 # ══════════════════════════════════════════════════════════════════════
+class ListaConSaldo(list):
+    """Lista de movimientos con metadatos de la lectura (saldos de apertura/cierre)."""
+    saldo_apertura = None
+    saldo_inicial = None
+    fecha_saldo_inicial = None
+    saldo_cierre = None
+
+
 def leer_mayor(file_bytes_or_path, encoding=None, avisos=None):
     """Lee el Mayor exportado de SAP B1. Detecta columnas por encabezado;
     si no las encuentra, usa el layout por posición conocido."""
     avisos = avisos if avisos is not None else []
-    texto, enc = _leer_texto(file_bytes_or_path)
-    filas, sep = _filas_csv(texto)
+    filas, enc = _cargar_filas(file_bytes_or_path)
 
     hi, hs = _fila_encabezado(filas, [('fecha',), ('cargoabono', 'debe', 'importe', 'debito', 'saldo')])
     cols = None
@@ -323,6 +393,7 @@ def leer_mayor(file_bytes_or_path, encoding=None, avisos=None):
                                     'origenno', 'numerotransaccion', 'notransaccion', 'transaccion'],
                                usados={c['tipo']})
         c['folio'] = _buscar_col(hs, ['folio'])
+        c['trans'] = _buscar_col(hs, ['nodetransaccion', 'notransaccion', 'numerodetransaccion', 'transaccion'])
         c['comentario'] = _buscar_col(hs, ['coment', 'detalle', 'glosa', 'memo', 'referencia'])
         c['nombre'] = _buscar_col(hs, ['nombrecuentacontrapartida', 'nombredecuentadecontrapartida',
                                        'nombredecontrapartida', 'nombrecontrapartida', 'nombresocio',
@@ -347,16 +418,18 @@ def leer_mayor(file_bytes_or_path, encoding=None, avisos=None):
                       'con configuración de EE.UU.); se interpretaron así.')
 
     def g(f, k):
-        i = cols.get(k) if cols else None
-        return f[i].strip() if i is not None and i < len(f) else ''
+        return _cel(f, cols.get(k) if cols else None)
 
     mayor, descartadas = [], 0
+    saldo_apertura = None
     base = (hi + 1) if cols else 1
     for j, f in enumerate(datos):
         i = base + j
-        if all(x.strip() == '' for x in f):
+        if _vacia(f):
             continue
         if cols:
+            if cols.get('saldo') is not None and 'activo' in str(_cel(f, 0)).lower() and saldo_apertura is None:
+                saldo_apertura = parse_num(g(f, 'saldo'))
             fecha = parse_fecha(g(f, 'fecha'), formato)
             fecha_vcto = parse_fecha(g(f, 'fecha_vcto'), formato) if cols.get('fecha_vcto') is not None else None
             if cols.get('importe') is not None:
@@ -364,11 +437,16 @@ def leer_mayor(file_bytes_or_path, encoding=None, avisos=None):
             else:
                 imp = parse_num(g(f, 'debe')) - parse_num(g(f, 'haber'))
             saldo = parse_num(g(f, 'saldo'))
-            comentario, nombre = g(f, 'comentario'), g(f, 'nombre')
-            tipo_col, nro_col = g(f, 'tipo'), g(f, 'nro')
-            folio = g(f, 'folio')
+            comentario, nombre = str(g(f, 'comentario')), str(g(f, 'nombre'))
+            tipo_col, nro_col = str(g(f, 'tipo')), str(g(f, 'nro'))
+            folio = str(g(f, 'folio'))
+            trans = str(g(f, 'trans')).strip()
+            if re.fullmatch(r'\d+\.0', trans):
+                trans = trans[:-2]
         else:
+            trans = ''
             # Layout por posición (export SAP de 20 columnas / reducido)
+            f = [str(x) for x in f]
             fecha = parse_fecha(f[0], formato) if f else None
             fecha_vcto = parse_fecha(f[1], formato) if len(f) > 1 else None
             if len(f) >= 15:
@@ -399,11 +477,13 @@ def leer_mayor(file_bytes_or_path, encoding=None, avisos=None):
         mayor.append({
             'idx': i, 'fecha': fecha, 'fecha_vcto': fecha_vcto,
             'ndoc': nro_doc, 'nro_doc': nro_doc, 'tipo_doc': tipo_doc,
-            'folio': folio, 'comentario': comentario, 'nombre': nombre,
+            'folio': folio, 'trans': trans, 'comentario': comentario, 'nombre': nombre,
             'importe': round(imp, 2), 'saldo': saldo,
         })
     if descartadas:
         avisos.append(f'MAYOR: {descartadas} filas con importe se descartaron por fecha ilegible.')
+    mayor = ListaConSaldo(mayor)
+    mayor.saldo_apertura = saldo_apertura
     if mayor:
         avisos.append(f"MAYOR: {len(mayor)} movimientos leídos ({enc}, columnas "
                       f"{'por encabezado' if cols else 'por posición'}), del "
@@ -413,13 +493,26 @@ def leer_mayor(file_bytes_or_path, encoding=None, avisos=None):
     return mayor
 
 
+def _col_texto(datos, candidatas, n=300):
+    """Entre columnas candidatas, la que tiene más texto descriptivo (no numérico)."""
+    mejor, mejor_n = None, -1
+    for c in candidatas:
+        k = 0
+        for f in datos[:n]:
+            v = f[c] if c < len(f) else ''
+            if isinstance(v, str) and len(v.strip()) > 5 and not re.fullmatch(r'[\d.,\s-]+', v.strip()):
+                k += 1
+        if k > mejor_n:
+            mejor, mejor_n = c, k
+    return mejor
+
+
 def leer_extracto(file_bytes_or_path, encoding=None, banco='Credicoop', avisos=None):
-    """Lee el extracto bancario. Detecta columnas por encabezado (sirve para
-    cualquier banco); si no hay encabezado usa el layout del perfil."""
+    """Lee el extracto bancario (CSV o XLSX). Detecta columnas por encabezado y
+    contenido; si no hay encabezado usa el layout del perfil del banco."""
     avisos = avisos if avisos is not None else []
     perfil = PERFILES_BANCO.get(banco, PERFILES_BANCO['Genérico'])
-    texto, enc = _leer_texto(file_bytes_or_path)
-    filas, sep = _filas_csv(texto)
+    filas, enc = _cargar_filas(file_bytes_or_path)
 
     hi, hs = _fila_encabezado(filas, [('fecha',), ('debito', 'credito', 'importe', 'monto', 'debe', 'haber')])
     cols = None
@@ -429,28 +522,31 @@ def leer_extracto(file_bytes_or_path, encoding=None, banco='Credicoop', avisos=N
                                  excluir=('valor',))
         if c['fecha'] is None:
             c['fecha'] = _buscar_col(hs, ['fecha'])
-        c['concepto'] = _buscar_col(hs, ['=concepto', '=descripcion', 'descripcion', 'concepto', 'detalle',
-                                         'leyenda', 'movimiento'])
-        c['debito'] = _buscar_col(hs, ['debito', '=debe', 'egreso'])
-        c['credito'] = _buscar_col(hs, ['credito', '=haber', 'ingreso'])
+        cand = [i for i, h in enumerate(hs) if re.search(r'concepto|descripcion|detalle|leyenda|movimiento', h)
+                and i != c['fecha']]
+        datos0 = filas[hi + 1:]
+        c['concepto'] = _col_texto(datos0, cand) if cand else None
+        c['debito'] = _buscar_col(hs, ['debito', '=debe', 'egreso'], excluir=('saldo',))
+        c['credito'] = _buscar_col(hs, ['credito', '=haber', 'ingreso'], excluir=('saldo',))
         c['importe'] = _buscar_col(hs, ['importe', 'monto'], excluir=('saldo',))
-        c['saldo'] = _buscar_col(hs, ['saldo'])
+        c['saldo'] = _buscar_col(hs, ['saldoacumulado', 'saldo'])
+        c['neto'] = _buscar_col(hs, ['=saldo'], usados={c['saldo']}) if c['importe'] is None else None
         usados = {v for v in c.values() if v is not None}
-        info_cols = [i for i, h in enumerate(hs)
+        c['info'] = [i for i, h in enumerate(hs)
                      if i not in usados and h and re.search(
-                         r'info|complement|referencia|observ|leyenda|causal|comprobante|concepto|'
-                         r'descripcion|detalle|grupo|origen', h)]
-        c['info'] = info_cols
-        if c['fecha'] is not None and (c['importe'] is not None or c['debito'] is not None or c['credito'] is not None):
+                         r'info|complement|referencia|observ|causal|comprobante|grupo|origen', h)]
+        if c['fecha'] is not None and c['concepto'] is not None and (
+                c['importe'] is not None or c['debito'] is not None or c['credito'] is not None):
             cols = c
     if cols is None and perfil.get('legacy'):
         cols = dict(perfil['legacy'])
         cols['info'] = [cols['info']]
+        cols['neto'] = None
         hi = -1
     if cols is None:
         avisos.append(f'EXTRACTO: no se reconocieron las columnas del archivo de {banco}. '
                       'Pasá un extracto de muestra para configurar este banco.')
-        return []
+        return ListaConSaldo()
     if not perfil.get('validado'):
         avisos.append(f'EXTRACTO: el formato de {banco} se leyó por encabezados genéricos; '
                       'validá los primeros resultados.')
@@ -465,40 +561,68 @@ def leer_extracto(file_bytes_or_path, encoding=None, banco='Credicoop', avisos=N
         formato = 'dmy'
 
     def g(f, k):
-        i = cols.get(k)
-        return f[i].strip() if i is not None and i < len(f) else ''
+        return _cel(f, cols.get(k))
 
-    extracto, descartadas = [], 0
+    extracto, descartadas, previas, inconsist = [], 0, 0, 0
+    saldo_inicial, fecha_si = None, None
     for j, f in enumerate(datos):
         i = hi + 1 + j
-        if all(x.strip() == '' for x in f):
+        if _vacia(f):
+            continue
+        conc = str(g(f, 'concepto'))
+        if re.search(r'SALDO (INICIAL|ANTERIOR)', ' '.join(str(x) for x in f[:3]).upper()):
+            fecha_si = parse_fecha(g(f, 'fecha'), formato)
+            for k in ('neto', 'saldo'):
+                v = parse_num(g(f, k))
+                if v:
+                    saldo_inicial = v
+                    break
             continue
         fecha = parse_fecha(g(f, 'fecha'), formato)
-        conc = g(f, 'concepto')
         debito = abs(parse_num(g(f, 'debito')))
         credito = abs(parse_num(g(f, 'credito')))
         imp_txt = g(f, 'importe')
-        imp = parse_num(imp_txt) if imp_txt else round(credito - debito, 2)
+        imp = parse_num(imp_txt) if imp_txt not in ('', None) else round(credito - debito, 2)
+        if cols.get('neto') is not None and g(f, 'neto') not in ('', None):
+            neto = parse_num(g(f, 'neto'))
+            if abs(neto - imp) > 0.011:
+                inconsist += 1
         if not fecha:
             if imp or debito or credito:
                 descartadas += 1
             continue
-        if 'SALDO INICIAL' in conc.upper() or 'SALDO ANTERIOR' in conc.upper():
-            continue
         if imp == 0 and debito == 0 and credito == 0:
             continue
-        info = ' | '.join(f[k].strip() for k in cols.get('info', [])
-                          if k is not None and k < len(f) and f[k].strip())
+        if fecha_si and fecha < fecha_si:
+            previas += 1     # ya incluido en el saldo inicial: período anterior
+            continue
+        info = ' | '.join(str(f[k]).strip() for k in cols.get('info', [])
+                          if k is not None and k < len(f) and str(f[k]).strip())
         extracto.append({
             'idx': i, 'fecha': fecha, 'concepto': conc, 'info': info,
             'debito': debito, 'credito': credito, 'saldo': parse_num(g(f, 'saldo')),
             'importe': round(imp, 2), 'gasto': es_gasto(conc, perfil),
         })
+    extracto = ListaConSaldo(extracto)
+    extracto.saldo_inicial = saldo_inicial
+    extracto.fecha_saldo_inicial = fecha_si
+    if saldo_inicial is not None:
+        extracto.saldo_cierre = round(saldo_inicial + sum(e['importe'] for e in extracto), 2)
+    elif extracto:
+        extracto.saldo_cierre = next((e['saldo'] for e in reversed(extracto) if e['saldo']), None)
     if descartadas:
         avisos.append(f'EXTRACTO: {descartadas} filas con importe se descartaron por fecha ilegible.')
+    if previas:
+        avisos.append(f'EXTRACTO: {previas} movimiento(s) anteriores al {fecha_si:%d/%m/%Y} se omiten '
+                      '(ya están reflejados en el saldo inicial).')
+    if inconsist:
+        avisos.append(f'EXTRACTO: {inconsist} filas donde débito/crédito no coincide con la columna de importe neto.')
     if extracto:
         avisos.append(f"EXTRACTO: {len(extracto)} movimientos leídos ({enc}), del "
                       f"{min(e['fecha'] for e in extracto):%d/%m/%Y} al {max(e['fecha'] for e in extracto):%d/%m/%Y}.")
+        if saldo_inicial is not None:
+            avisos.append(f"EXTRACTO: saldo inicial ${saldo_inicial:,.2f}; saldo de cierre calculado "
+                          f"${extracto.saldo_cierre:,.2f}.")
     else:
         avisos.append('EXTRACTO: no se leyó ningún movimiento. Verificá que subiste el extracto del banco.')
     return extracto
@@ -566,8 +690,11 @@ def _causa_sap(s, info, ctx):
         return pref + 'Cobro registrado en SAP sin acreditación en el extracto: verificar cuenta bancaria o rechazo.'
     if s.get('fecha_vcto') and corte and s['fecha_vcto'] > corte:
         return pref + f"Cheque diferido con vencimiento {s['fecha_vcto']:%d/%m/%Y}, posterior al extracto."
+    if tipo == 'PP' and re.search(r'banco|credicoop', s['nombre'], re.I):
+        return pref + ('Asiento de gastos/servicios bancarios que no coincide exacto con los gastos del extracto: '
+                       'comparar con el resumen mensual de GASTOS BANCARIOS.')
     if tipo == 'PP':
-        return pref + 'Pago emitido no debitado aún (cheque pendiente de cobro o transferencia rechazada).'
+        return pref + 'Pago emitido sin débito en el extracto: cheque pendiente de cobro, otro medio de pago u otra cuenta.'
     if tipo == 'AS':
         return pref + 'Asiento manual sin movimiento bancario: verificar si corresponde a esta cuenta.'
     return pref + 'Débito registrado en SAP sin movimiento en el extracto.'
@@ -643,7 +770,16 @@ def _buscar_subconjuntos(cands, objetivo, max_r=4, max_sol=2):
     return sols
 
 
-def conciliar(mayor, extracto, saldo_banco, feedback_reglas=None, cruces_historicos=None):
+def saldo_banco_a_fecha(extracto, corte):
+    """Saldo del banco al cierre del día `corte` (saldo inicial + movimientos hasta esa fecha)."""
+    si = getattr(extracto, 'saldo_inicial', None)
+    if si is None:
+        return None
+    return round(si + sum(e['importe'] for e in extracto if e['fecha'] <= corte), 2)
+
+
+def conciliar(mayor, extracto, saldo_banco, feedback_reglas=None, cruces_historicos=None, fecha_corte=None,
+              saldos_iniciales=None):
     """
     Corre el motor completo de conciliación.
 
@@ -655,6 +791,9 @@ def conciliar(mayor, extracto, saldo_banco, feedback_reglas=None, cruces_histori
     """
     feedback_reglas = feedback_reglas or {}
     cruces_historicos = cruces_historicos or {}
+    if fecha_corte:
+        mayor = [s for s in mayor if s.get('idx', 0) < 0 or s['fecha'] <= fecha_corte]
+        extracto = [e for e in extracto if e.get('idx', 0) < 0 or e['fecha'] <= fecha_corte]
     _curr = [s for s in mayor if s.get('idx', 0) >= 0]
     SALDO_SAP = _curr[-1]['saldo'] if _curr else (mayor[-1]['saldo'] if mayor else 0)
     SALDO_BCO = saldo_banco
@@ -752,6 +891,48 @@ def conciliar(mayor, extracto, saldo_banco, feedback_reglas=None, cruces_histori
                             'motivo': f'Duplica el asiento {original} (mismos importes, mismo día)'}
                         excluir_idx.add(x['idx'])
 
+    # ── FASE 0c: anulaciones con referencia explícita ─────────────────
+    # SAP escribe "(Anulación) - N" donde N es el Nº de transacción del asiento
+    # original. Se aparea cada línea de la anulación con la línea original de
+    # importe opuesto: ninguna de las dos toca el banco.
+    por_trans = defaultdict(list)
+    for s in sap_real:
+        if s.get('trans'):
+            por_trans[s['trans']].append(s)
+    for s in sap_real:
+        if s['idx'] in excluir_idx:
+            continue
+        m_an = re.search(r'anulaci[oó]n\)?\s*-\s*(\d+)\s*$', s['comentario'], re.IGNORECASE)
+        if not m_an:
+            continue
+        for o in sorted(por_trans.get(m_an.group(1), []), key=lambda x: x['idx']):
+            if o['idx'] in excluir_idx or o['idx'] == s['idx']:
+                continue
+            if abs(o['importe'] + s['importe']) < TOL_IMPORTE:
+                for x, otro in ((s, o), (o, s)):
+                    cruces[x['idx']] = {
+                        'nivel': 'CANCELACION', 'bco': None, 'dias': 0,
+                        'motivo': f"Anulación del asiento {o['ndoc']} (transacción {m_an.group(1)}) — sin movimiento bancario"}
+                    excluir_idx.add(x['idx'])
+                break
+
+    # ── FASE 0d: compensaciones internas AS/TT/PC (mismo día, mismo nombre, importes opuestos) ──
+    comp = defaultdict(list)
+    for s in sap_real:
+        if s['idx'] in excluir_idx or s.get('tipo_doc') not in ('AS', 'TT', 'PC'):
+            continue
+        nm = (s['nombre'] or s['comentario']).lower().strip()
+        if nm:
+            comp[(s['fecha'], nm, round(abs(s['importe']), 2))].append(s)
+    for clave, items in sorted(comp.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2])):
+        pos = [x for x in items if x['importe'] > 0]
+        neg = [x for x in items if x['importe'] < 0]
+        for a, b in zip(sorted(pos, key=lambda x: x['idx']), sorted(neg, key=lambda x: x['idx'])):
+            for x in (a, b):
+                cruces[x['idx']] = {'nivel': 'CANCELACION', 'bco': None, 'dias': 0,
+                                    'motivo': f"Compensación interna {a['ndoc']} / {b['ndoc']} (mismo día, importes opuestos)"}
+                excluir_idx.add(x['idx'])
+
     # ── FASE 1: DP — 1 SAP a varias acreditaciones banco ──────────────
     # Solo se cruza si la combinación es ÚNICA. Se busca primero en ventanas
     # cortas y se amplía; si en la primera ventana con solución hay más de
@@ -832,12 +1013,19 @@ def conciliar(mayor, extracto, saldo_banco, feedback_reglas=None, cruces_histori
             if (sap_key(s), bco_key(e)) in pares_bloq:
                 continue
             dias = abs((fecha_ref - e['fecha']).days)
-            if dias > tolerancia(e['concepto']):
-                continue
+            tol_e = tolerancia(e['concepto'])
             de = (e['concepto'] + ' ' + e['info']).lower()
             cuit_e = extraer_cuit(de)
             match_cuit = bool(cuit_s and cuit_e and cuit_s == cuit_e)
             sim_d = max(sim_palabras(s['nombre'], de), sim_ngrams_recall(s['nombre'], de)) if s['nombre'] else 0.0
+            # Con CUIT o nombre del titular coincidente, el pago puede estar desfasado más allá
+            # de la tolerancia habitual del concepto (registro tardío): se admite hasta 60 días.
+            fuera_tol = False
+            if dias > tol_e:
+                if dias <= VENTANA_NOMBRE and (match_cuit or sim_d >= UMBRAL_NOMBRE):
+                    fuera_tol = True
+                else:
+                    continue
             es_sueldo = 'sueldo' in ds and es_hab(e['concepto'])
             score = max(0.3, 0.6 - dias * 0.003) + 0.1
             if match_cuit: score += 0.35
@@ -845,9 +1033,10 @@ def conciliar(mayor, extracto, saldo_banco, feedback_reglas=None, cruces_histori
             if dias <= 2: score += 0.15
             if es_sueldo: score += 0.3
             if usa_vcto: score += 0.25
+            if fuera_tol: score -= 0.05
             fuerte = match_cuit or sim_d >= 0.15 or es_sueldo
             nivel = 'EXACTO' if (fuerte or usa_vcto) else 'FECHA'
-            partes = ['importe', f"{'vcto' if usa_vcto else 'fecha'}±{dias}d"]
+            partes = ['importe', f"{'vcto' if usa_vcto else 'fecha'}±{dias}d" + (' (fuera de la tolerancia habitual)' if fuera_tol else '')]
             if match_cuit: partes.append('CUIT')
             if sim_d >= 0.15: partes.append(f'desc({sim_d:.0%})')
             if es_sueldo: partes.append('HAB')
@@ -905,12 +1094,14 @@ def conciliar(mayor, extracto, saldo_banco, feedback_reglas=None, cruces_histori
             for ex in grupo_e:
                 bloqueados.add(ex['idx'])
             continue
+        n_s_ventana = sum(1 for q in por_bco[e['idx']] if q['s']['idx'] not in decididos or q['s']['idx'] in sap_multiples)
+        n_b_ventana = sum(1 for q in por_sap[s['idx']] if q['e']['idx'] not in used_bco and q['e']['idx'] not in bloqueados)
         if es_redondo(s['importe']) and not p['fuerte'] \
-                and (imp_cnt_sap[imp_abs] > 1 or imp_cnt_bco[imp_abs] > 1):
+                and (n_s_ventana > 1 or n_b_ventana > 1):
             cruces[s['idx']] = {
                 'nivel': 'MULTIPLES', 'bco': e, 'dias': p['dias'],
                 'candidatos': [q['e'] for q in por_sap[s['idx']] if q['e']['idx'] not in used_bco],
-                'motivo': f"{motivo} (importe redondo sin CUIT ni nombre — SAP×{imp_cnt_sap[imp_abs]} BCO×{imp_cnt_bco[imp_abs]})"}
+                'motivo': f"{motivo} (importe redondo sin CUIT ni nombre — {n_s_ventana} partida(s) SAP y {n_b_ventana} movimiento(s) banco en la ventana)"}
             decididos.add(s['idx'])
             sap_multiples.add(s['idx'])
             bloqueados.add(e['idx'])
@@ -919,6 +1110,52 @@ def conciliar(mayor, extracto, saldo_banco, feedback_reglas=None, cruces_histori
                             'score': p['score']}
         decididos.add(s['idx'])
         usar(e, s['idx'])
+
+    # ── FASE 2b: importes recurrentes (cuotas) apareados por orden cronológico ─
+    # Un grupo de partidas SAP del MISMO proveedor/tipo, con igual cantidad de
+    # movimientos banco compatibles, se aparea en orden de fecha. Se marca SECUENCIA
+    # para que sea visible que el apareo se hizo por orden y no por un dato único.
+    mult_idx = [s for s in sap_real if cruces.get(s['idx'], {}).get('nivel') == 'MULTIPLES'
+                and cruces[s['idx']].get('candidatos')]
+    padre = {}
+
+    def _f(x):
+        while padre.setdefault(x, x) != x:
+            padre[x] = padre[padre[x]]
+            x = padre[x]
+        return x
+    for s in mult_idx:
+        for e in cruces[s['idx']]['candidatos']:
+            padre[_f(('s', s['idx']))] = _f(('b', e['idx']))
+    comp_s, comp_b = defaultdict(list), defaultdict(set)
+    sap_by_idx = {s['idx']: s for s in sap_real}
+    for s in mult_idx:
+        k = _f(('s', s['idx']))
+        comp_s[k].append(s)
+        for e in cruces[s['idx']]['candidatos']:
+            comp_b[k].add(e['idx'])
+    bco_by_idx = {e['idx']: e for e in extracto}
+    for k in sorted(comp_s, key=lambda k: min(x['idx'] for x in comp_s[k])):
+        ss = sorted(comp_s[k], key=lambda x: (x['fecha'], x['idx']))
+        bb = sorted((bco_by_idx[i] for i in comp_b[k] if i not in used_bco),
+                    key=lambda x: (x['fecha'], x['idx']))
+        if len(ss) < 2 or len(ss) != len(bb):
+            continue
+        nombres = {(x['nombre'] or x['comentario']).lower().strip() for x in ss}
+        if len(nombres) != 1 or not next(iter(nombres)) or len({x['tipo_doc'] for x in ss}) != 1:
+            continue
+        if len({round(x['importe'], 2) for x in ss}) != 1 or len({round(x['importe'], 2) for x in bb}) != 1:
+            continue
+        pares_ok = all(abs(((x['fecha_vcto'] if x['tipo_doc'] == 'PP' and x.get('fecha_vcto') else x['fecha']) - y['fecha']).days)
+                       <= tolerancia(y['concepto']) for x, y in zip(ss, bb))
+        if not pares_ok:
+            continue
+        for x, y in zip(ss, bb):
+            cruces[x['idx']] = {'nivel': 'SECUENCIA', 'bco': y, 'dias': abs((x['fecha'] - y['fecha']).days),
+                                'motivo': f"importe recurrente ${abs(x['importe']):,.2f}: {len(ss)} partidas de "
+                                          f"{x['nombre'] or x['comentario']} apareadas por orden de fecha"}
+            usar(y, x['idx'])
+            bloqueados.discard(y['idx'])
 
     # ── FASE 3: multi-SAP a 1 banco ───────────────────────────────────
     sin_cruce_ahora = [s for s in sap_real if s['idx'] not in cruces and s['idx'] not in excluir_idx]
@@ -946,41 +1183,53 @@ def conciliar(mayor, extracto, saldo_banco, feedback_reglas=None, cruces_histori
             usar(be, items[0]['idx'])
 
     # ── FASE 4: gastos bancarios agrupados contra el asiento de gastos ─
+    # El asiento de SAP (p. ej. PP "BANCO CREDICOOP") agrupa gastos del banco de
+    # un tramo de días y de uno o más tipos. Se busca, con sumas prefijas, un tramo
+    # contiguo de días y un conjunto de tipos cuya suma coincida EXACTA al centavo.
+    # Solo se cruza si la solución es única (mismas líneas en todas las variantes).
     gastos = [e for e in extracto if e['gasto']]
-    gastos_libres = [e for e in gastos if e['idx'] not in used_bco]
-    agrupaciones = []
-    if gastos_libres:
-        por_mes = defaultdict(list)
-        por_mes_tipo = defaultdict(list)
-        por_dia = defaultdict(list)
-        for e in gastos_libres:
-            por_mes[(e['fecha'].year, e['fecha'].month)].append(e)
-            por_mes_tipo[(e['fecha'].year, e['fecha'].month, e['gasto'])].append(e)
-            por_dia[e['fecha']].append(e)
-        agrupaciones = ([('período completo', gastos_libres)]
-                        + [(f'mes {k[1]:02d}/{k[0]}', v) for k, v in sorted(por_mes.items())]
-                        + [(f'{k[2]} {k[1]:02d}/{k[0]}', v) for k, v in sorted(por_mes_tipo.items())]
-                        + [(f'día {k:%d/%m}', v) for k, v in sorted(por_dia.items())])
-        # misma combinación de líneas con distinto nombre de grupo cuenta una sola vez
-        _vistas, _unicas = set(), []
-        for nombre_g, g in agrupaciones:
-            k = frozenset(e['idx'] for e in g)
-            if k not in _vistas:
-                _vistas.add(k)
-                _unicas.append((nombre_g, g))
-        agrupaciones = _unicas
-    _pat_txt_gasto = re.compile(r'banc|gasto|comis|impuest|iva|ley|sircreb|iibb|credicoop|icbc|galicia|santander|macro|nacion', re.I)
-    for s in [s for s in sap_real if s['idx'] not in cruces and s['idx'] not in excluir_idx and s['importe'] < 0
-              and _pat_txt_gasto.search(s['nombre'] + ' ' + s['comentario'])]:
-        ok = [(n, g) for n, g in agrupaciones
-              if abs(_suma(g) - s['importe']) < TOL_IMPORTE and not any(e['idx'] in used_bco for e in g)]
-        if len(ok) == 1:
-            nombre_g, g = ok[0]
-            cruces[s['idx']] = {'nivel': 'GASTOS', 'bco': g[0], 'bco_list': g,
-                                'dias': max(abs((e['fecha'] - s['fecha']).days) for e in g),
-                                'motivo': f'Asiento de gastos = {len(g)} gastos bancarios ({nombre_g})'}
+    _pat_txt_gasto = re.compile(r'banc|gasto|comis|impuest|\biva\b|\bley\b|sircreb|iibb|credicoop', re.I)
+    cand_g = [s for s in sap_real if s['idx'] not in cruces and s['idx'] not in excluir_idx and s['importe'] < 0
+              and _pat_txt_gasto.search(s['nombre'] + ' ' + s['comentario'])]
+    for s in sorted(cand_g, key=lambda s: (s['fecha'], s['idx'])):
+        libres = [e for e in gastos if e['idx'] not in used_bco]
+        tipos = sorted({e['gasto'] for e in libres})
+        if not tipos:
+            break
+        objetivo = round(s['importe'] * 100)
+        soluciones = {}
+        for r_ in range(1, len(tipos) + 1):
+            for sub in combinations(tipos, r_):
+                lineas = [e for e in libres if e['gasto'] in sub]
+                dias = sorted({e['fecha'] for e in lineas})
+                por_dia = defaultdict(int)
+                for e in lineas:
+                    por_dia[e['fecha']] += round(e['importe'] * 100)
+                pref, acc = [0], 0
+                for d in dias:
+                    acc += por_dia[d]
+                    pref.append(acc)
+                pos = defaultdict(list)
+                for k, pv in enumerate(pref):
+                    pos[pv].append(k)
+                for k in range(1, len(pref)):
+                    for i0 in [x for delta in (0, 1, -1) for x in pos.get(pref[k] - objetivo - delta, [])]:
+                        if i0 < k:
+                            sel = [e for e in lineas if dias[i0] <= e['fecha'] <= dias[k - 1]]
+                            soluciones[frozenset(e['idx'] for e in sel)] = (sub, dias[i0], dias[k - 1], sel)
+        if len(soluciones) == 1:
+            sub, d0, d1, g = next(iter(soluciones.values()))
+            g = sorted(g, key=lambda e: (e['fecha'], e['idx']))
+            cruces[s['idx']] = {
+                'nivel': 'GASTOS', 'bco': g[0], 'bco_list': g,
+                'dias': max(abs((e['fecha'] - s['fecha']).days) for e in g),
+                'motivo': f"Asiento de gastos = {len(g)} gastos bancarios del {d0:%d/%m} al {d1:%d/%m} ({', '.join(sub)})"}
             for e in g:
                 usar(e, s['idx'])
+        elif len(soluciones) > 1:
+            cruces[s['idx']] = {
+                'nivel': 'MULTIPLES', 'bco': None, 'dias': 0, 'candidatos': [],
+                'motivo': f"Gastos bancarios: {len(soluciones)} combinaciones de tramo/tipo suman ${abs(s['importe']):,.2f} — elegir"}
 
     # ── IDs de cruce (trazabilidad) ───────────────────────────────────
     id_por_bco = {}
@@ -1020,6 +1269,11 @@ def conciliar(mayor, extracto, saldo_banco, feedback_reglas=None, cruces_histori
     sc_bco = round(SALDO_BCO + db_c + cr_c, 2)
     sc_sap = round(SALDO_SAP + db_nc + cr_nc + gastos_nc_total, 2)
     diferencia = round(sc_bco - sc_sap, 2)
+    # Arrastre: si el saldo inicial del banco y el del Mayor ya diferían al abrir el período,
+    # esa diferencia es anterior a las partidas de este período y se muestra aparte.
+    dif_apertura = 0.0
+    if saldos_iniciales and None not in saldos_iniciales:
+        dif_apertura = round(saldos_iniciales[0] - saldos_iniciales[1], 2)
 
     # Causas probables
     sap_por_imp_abs = defaultdict(list)
@@ -1065,8 +1319,11 @@ def conciliar(mayor, extracto, saldo_banco, feedback_reglas=None, cruces_histori
                      and cruces[s['idx']]['nivel'] not in NIVELES_PENDIENTES]
     bco_total = [e for e in extracto]
     bco_resuelto = [e for e in extracto if e['idx'] in cruces_bco]
+    anuladas = [s for s in resueltos_sap if cruces[s['idx']]['nivel'] == 'CANCELACION']
     stats = {
         'sap_total': len(sap_real),
+        'sap_anuladas': len(anuladas),
+        'sap_con_banco': len(resueltos_sap) - len(anuladas),
         'sap_conciliado': len(resueltos_sap),
         'sap_pct': round(100 * len(resueltos_sap) / len(sap_real), 1) if sap_real else 0.0,
         'bco_total': len(bco_total),
@@ -1078,6 +1335,7 @@ def conciliar(mayor, extracto, saldo_banco, feedback_reglas=None, cruces_histori
     }
 
     return {
+        'fecha_corte': fecha_corte,
         'mayor': mayor, 'extracto': extracto,
         'cruces': cruces, 'cruces_bco': cruces_bco, 'id_por_bco': id_por_bco,
         'sin_sap': sin_sap, 'sin_bco': sin_bco, 'gastos': gastos, 'gastos_nc': gastos_nc,
@@ -1089,5 +1347,6 @@ def conciliar(mayor, extracto, saldo_banco, feedback_reglas=None, cruces_histori
         'db_nc': db_nc, 'cr_nc': cr_nc, 'gastos_nc_total': gastos_nc_total,
         'db_c': db_c, 'cr_c': cr_c,
         'sc_bco': sc_bco, 'sc_sap': sc_sap, 'dif': diferencia,
+        'dif_apertura': dif_apertura, 'dif_sin_explicar': round(diferencia - dif_apertura, 2),
         'sap_key_fn': sap_key, 'bco_key_fn': bco_key,
     }

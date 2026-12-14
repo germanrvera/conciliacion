@@ -107,9 +107,9 @@ with tab_cargar:
 
     col1, col2 = st.columns(2)
     with col1:
-        archivo_mayor = st.file_uploader("MAYOR.csv (export de SAP)", type=['csv'])
+        archivo_mayor = st.file_uploader("MAYOR (export de SAP, .csv o .xlsx)", type=['csv', 'xlsx'])
     with col2:
-        archivo_extracto = st.file_uploader("EXTRACTO.csv (extracto del banco)", type=['csv'])
+        archivo_extracto = st.file_uploader("EXTRACTO (extracto del banco, .csv o .xlsx)", type=['csv', 'xlsx'])
 
     # Auto-leer saldo de cierre desde el extracto (última fila con saldo != 0)
     _saldo_auto = 0.0
@@ -119,7 +119,8 @@ with tab_cargar:
             try:
                 _ext_preview = motor.leer_extracto(archivo_extracto)
                 archivo_extracto.seek(0)
-                st.session_state[_cache_key] = next(
+                _sc = getattr(_ext_preview, 'saldo_cierre', None)
+                st.session_state[_cache_key] = _sc if _sc else next(
                     (e['saldo'] for e in reversed(_ext_preview) if e.get('saldo', 0) != 0),
                     0.0
                 )
@@ -133,11 +134,16 @@ with tab_cargar:
     with col4:
         saldo_banco = st.number_input(
             "Saldo banco de cierre ($)",
-            min_value=0.0, value=_saldo_auto, step=0.01, format="%.2f",
+            value=float(_saldo_auto), step=0.01, format="%.2f",
             help="Se completa automáticamente desde el extracto. Podés editarlo si el período no coincide."
         )
         if _saldo_auto > 0 and saldo_banco == _saldo_auto:
             st.caption("📋 Auto-leído del extracto")
+
+    cortar = st.checkbox(
+        "Conciliar hasta el último día que tienen en común el Mayor y el extracto", value=True,
+        help="Si el Mayor llega más lejos que el extracto (o al revés), lo posterior no puede cruzarse todavía: "
+             "se deja afuera y el saldo del banco se calcula a esa fecha.")
 
     if st.button("🔄 Hacer conciliación", type="primary",
                   disabled=not (archivo_mayor and archivo_extracto)):
@@ -153,10 +159,23 @@ with tab_cargar:
             extracto_completo = extracto + pend_bco
             reglas   = fb.reglas_desde_feedback()
             historico = hist.cargar_historial()
+            corte = None
+            saldo_usar = saldo_banco
+            if cortar and mayor and extracto:
+                corte = min(max(s['fecha'] for s in mayor), max(e['fecha'] for e in extracto))
+                if getattr(extracto, 'saldo_inicial', None) is not None and abs(saldo_banco - _saldo_auto) < 0.005:
+                    saldo_usar = motor.saldo_banco_a_fecha(extracto, corte)
+                if corte < max(s['fecha'] for s in mayor):
+                    avisos_lectura.append(f"MAYOR: se conciliaron los movimientos hasta el {corte:%d/%m/%Y}; "
+                                          "lo posterior queda para el próximo período.")
+                if corte < max(e['fecha'] for e in extracto):
+                    avisos_lectura.append(f"EXTRACTO: movimientos posteriores al {corte:%d/%m/%Y} fuera de esta conciliación.")
             resultado = motor.conciliar(
-                mayor_completo, extracto_completo, saldo_banco,
+                mayor_completo, extracto_completo, saldo_usar,
                 feedback_reglas=reglas,
                 cruces_historicos=historico,
+                fecha_corte=corte,
+                saldos_iniciales=(getattr(extracto, 'saldo_inicial', None), getattr(mayor, 'saldo_apertura', None)),
             )
             resultado['_diag_dp']   = motor.diagnostico_dp(mayor_completo, extracto_completo)
             resultado['_avisos']    = avisos_lectura
@@ -203,13 +222,15 @@ with tab_resultado:
             k1.metric("SAP conciliado", f"{stt['sap_pct']}%", f"{stt['sap_conciliado']}/{stt['sap_total']}", delta_color="off")
             k2.metric("Banco conciliado", f"{stt['bco_pct']}%", f"{stt['bco_conciliado']}/{stt['bco_total']}", delta_color="off")
             k3.metric("Partidas pendientes", f"{stt['sap_pendientes']} SAP / {stt['bco_pendientes']} banco")
+            st.caption(f"De las {stt['sap_conciliado']} partidas SAP conciliadas, {stt['sap_con_banco']} cruzan con un "
+                       f"movimiento del banco y {stt['sap_anuladas']} son anulaciones/compensaciones internas.")
 
         dif = r['dif']
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Saldo banco", f"${r['SALDO_BCO']:,.2f}")
         c2.metric("Saldo SAP", f"${r['SALDO_SAP']:,.2f}")
-        c3.metric("Diferencia conciliada", f"${dif:,.2f}",
-                   delta="✓ Cierra" if abs(dif) < 1 else "⚠ Revisar", delta_color="off")
+        c3.metric("Diferencia sin explicar", f"${r['dif_sin_explicar']:,.2f}",
+                   delta="✓ Cierra" if abs(r['dif_sin_explicar']) < 1 else "⚠ Revisar", delta_color="off")
         total_cruzado = sum(v for k, v in r['niveles'].items()
                              if k not in ('REVERSION', 'CANCELACION', 'SIN_CRUCE_CONFIRMADO', 'MULTIPLES', 'DP_MULTIPLES'))
         c4.metric("Cruzados automáticamente", total_cruzado)
@@ -300,7 +321,7 @@ with tab_resultado:
         _cr_nc      = r['cr_nc']  # créditos banco sin SAP (positivo)
         _sc_bco     = r['sc_bco']
         _sc_sap     = r['sc_sap']
-        _cierra     = abs(r['dif']) < 1
+        _cierra     = abs(r['dif_sin_explicar']) < 1
 
         col_bco, col_sap = st.columns(2)
         with col_bco:
@@ -328,10 +349,13 @@ with tab_resultado:
             df_sap["Importe"] = df_sap["Importe"].apply(lambda x: f"${x:,.2f}")
             st.table(df_sap.set_index("Concepto"))
 
+        if abs(r['dif_apertura']) >= 0.005:
+            st.info(f"Diferencia ya existente en los saldos iniciales (banco vs Mayor): ${r['dif_apertura']:,.2f}. "
+                    "Es anterior a este período; se muestra aparte.")
         if _cierra:
-            st.success(f"✅ La conciliación cierra — diferencia: ${r['dif']:,.2f}")
+            st.success(f"✅ La conciliación cierra — diferencia sin explicar: ${r['dif_sin_explicar']:,.2f}")
         else:
-            st.error(f"⚠ Diferencia sin explicar: ${r['dif']:,.2f} — revisá las partidas pendientes")
+            st.error(f"⚠ Diferencia sin explicar: ${r['dif_sin_explicar']:,.2f} — revisá las partidas pendientes")
 
         st.divider()
 
@@ -640,10 +664,10 @@ with tab_descargar:
             type="primary",
         )
 
-        if abs(r['dif']) < 1:
-            st.success(f"✓ La conciliación cierra en cero.")
+        if abs(r['dif_sin_explicar']) < 1:
+            st.success("✓ La conciliación cierra en cero.")
         else:
-            st.warning(f"⚠ Diferencia de ${r['dif']:,.2f} — revisá los pendientes antes de cerrar el período.")
+            st.warning(f"⚠ Diferencia de ${r['dif_sin_explicar']:,.2f} — revisá los pendientes antes de cerrar el período.")
 
 # ══════════════════════════════════════════════════════════════════════
 # SIDEBAR — resumen de feedback acumulado

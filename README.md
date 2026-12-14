@@ -103,3 +103,17 @@ pip install pytest
 python -m pytest tests -q
 ```
 `tests/test_precision.py` simula ~820 pares SAP/banco con verdad conocida y verifica 0 cruces falsos.
+
+
+### Archivos .xlsx y datos reales (v2.1)
+- La app acepta el Mayor y el extracto en **.csv o .xlsx** (formato real de SAP B1 y de Credicoop: importes
+  como texto "1.234,56 ARS" o "(1.234,56)", fechas mezcladas, encabezados desalineados).
+- **Anulaciones de SAP:** "(Anulación) - N" se aparea con el asiento original (Nº de transacción N) y ninguno
+  de los dos va al banco. También se anulan compensaciones internas AS/TT/PC del mismo día.
+- **Gastos bancarios:** un asiento (p. ej. PP "BANCO CREDICOOP") se cruza con el tramo de días y los tipos de
+  gasto que suman exacto al centavo, solo si la solución es única. La solapa GASTOS BANCARIOS trae un resumen
+  mensual de lo contabilizado y lo pendiente.
+- **Cuotas recurrentes:** misma partida y mismo importe repetidos se aparean por orden de fecha (nivel SECUENCIA).
+- **CUIT o nombre coincidente:** se admite hasta 60 días fuera de la tolerancia habitual del concepto.
+- **Corte de fecha:** se concilia hasta el último día común; el saldo del banco se recalcula a esa fecha.
+- **Saldos iniciales:** la diferencia que ya traían el banco y el Mayor al abrir se muestra aparte.

@@ -20,7 +20,7 @@ def _bg_de(nivel):
         'EXACTO': EX, 'FECHA': FE, 'MULTIPLES': MU, 'DP': DP_C,
         'MULTI_SAP': MS_C, 'REVERSION': REV_C, 'CANCELACION': REV_C,
         'MANUAL': MANUAL_C, 'SIN_CRUCE_CONFIRMADO': A1,
-        'HISTORICO': 'D9EAD3', 'GASTOS': GA, 'DP_MULTIPLES': MU,
+        'HISTORICO': 'D9EAD3', 'GASTOS': GA, 'DP_MULTIPLES': MU, 'SECUENCIA': 'E2EFDA',
     }.get(nivel, A1)
 
 
@@ -124,6 +124,11 @@ def generar_excel(resultado, banco_nombre='Credicoop', out_path=None):
     dif_f = _Ft(True, OK if abs(dif) < 1 else WA, 12)
     _W(ws, 11, 2, 'DIFERENCIA CONCILIADA', bg=dif_bg, fnt=dif_f, aln=_Al("left"))
     _W(ws, 11, 3, dif, bg=dif_bg, fnt=dif_f, aln=_Al("right"), fmt=NUM)
+    dif_ap = resultado.get('dif_apertura', 0.0); dif_se = resultado.get('dif_sin_explicar', dif)
+    _W(ws, 12, 6, 'Dif. saldos iniciales', bg=A1, fnt=_Ft(True, size=9), aln=_Al("left"))
+    _W(ws, 12, 7, dif_ap, bg=A1, fnt=_Ft(True), aln=_Al("right"), fmt=NUM)
+    _W(ws, 13, 6, 'DIFERENCIA SIN EXPLICAR', bg=EX if abs(dif_se) < 1 else PE, fnt=_Ft(True, size=9), aln=_Al("left"))
+    _W(ws, 13, 7, dif_se, bg=EX if abs(dif_se) < 1 else PE, fnt=_Ft(True), aln=_Al("right"), fmt=NUM)
     if stats:
         _W(ws, 9, 6, 'Conciliado SAP', bg=A1, fnt=_Ft(True, size=9), aln=_Al("left"))
         _W(ws, 9, 7, f"{stats['sap_pct']}%  ({stats['sap_conciliado']}/{stats['sap_total']})",
@@ -134,7 +139,7 @@ def generar_excel(resultado, banco_nombre='Credicoop', out_path=None):
         _W(ws, 11, 6, 'Gastos no contabilizados', bg=A1, fnt=_Ft(True, size=9), aln=_Al("left"))
         _W(ws, 11, 7, gastos_nc_total, bg=GA, fnt=_Ft(True), aln=_Al("right"), fmt=NUM)
 
-    ws.row_dimensions[12].height = 8; ws.row_dimensions[13].height = 15
+    ws.row_dimensions[12].height = 15; ws.row_dimensions[13].height = 15
     _W(ws, 13, 2, 'Resultado del cruce automático', bg=H2, fnt=_Ft(True, 'FFFFFF', 9), aln=_Al("left"), span=2)
     filas_stats = [
         ('EXACTO', niveles.get('EXACTO', 0), EX),
@@ -144,6 +149,7 @@ def generar_excel(resultado, banco_nombre='Credicoop', out_path=None):
         ('Cruce manual (operador)', niveles.get('MANUAL', 0), MANUAL_C),
         ('Reversión / cancelación contable',
          niveles.get('REVERSION', 0) + niveles.get('CANCELACION', 0), REV_C),
+        ('Importes recurrentes (SECUENCIA)', niveles.get('SECUENCIA', 0), 'E2EFDA'),
         ('Gastos bancarios vs asiento de gastos', niveles.get('GASTOS', 0), GA),
         ('MÚLTIPLES — revisar', niveles.get('MULTIPLES', 0) + niveles.get('DP_MULTIPLES', 0), MU),
         ('SAP sin cruce', len(sin_sap), PE),
@@ -163,6 +169,7 @@ def generar_excel(resultado, banco_nombre='Credicoop', out_path=None):
         (FE, 'FECHA', 'Importe + fecha dentro de tolerancia'),
         (DP_C, 'DP', 'Depósito cruzado con varias líneas banco'),
         (MS_C, 'MULTI-SAP', 'Varias partidas SAP suman 1 movimiento banco'),
+        ('E2EFDA', 'SECUENCIA', 'Cuotas de igual importe y proveedor, apareadas por orden de fecha (revisar)'),
         (MANUAL_C, 'MANUAL', 'Cruce confirmado manualmente por el operador'),
         (REV_C, 'REVERSIÓN/CANCEL.', 'Par contable interno — sin banco propio'),
         (MU, 'MÚLTIPLES', 'Varios candidatos posibles: el motor no adivina, decide el operador'),
@@ -333,6 +340,29 @@ def generar_excel(resultado, banco_nombre='Credicoop', out_path=None):
         _W(wg, row, 3, e['importe'], bg=bg, fnt=_Ft(size=9), aln=_Al("right"), fmt=NUM, brd=_Bd())
         _W(wg, row, 4, e['gasto'], bg=GA, fnt=_Ft(size=8, italic=True), aln=_Al("left"), brd=_Bd())
         tot_g[e['gasto']] += e['importe']; row += 1
+    # Resumen mensual: cuánto del gasto bancario ya está contabilizado en SAP
+    for col, w in [('F', 12), ('G', 26), ('H', 18), ('I', 18), ('J', 20)]:
+        wg.column_dimensions[col].width = w
+    _W(wg, 1, 6, 'RESUMEN MENSUAL — ¿ya está contabilizado en SAP?', bg='A9573B', fnt=_Ft(True, 'FFFFFF', 10),
+       aln=_Al("left"), span=5)
+    for c, l in [(6, 'MES'), (7, 'TIPO'), (8, 'TOTAL BANCO'), (9, 'CONTABILIZADO'), (10, 'PENDIENTE')]:
+        _W(wg, 2, c, l, bg=H3, fnt=_Ft(True, T, 9), aln=_Al())
+    tot_m = defaultdict(float); cont_m = defaultdict(float)
+    for e in gastos:
+        k = (e['fecha'].year, e['fecha'].month, e['gasto'])
+        tot_m[k] += e['importe']
+        if e['idx'] in cruces_bco:
+            cont_m[k] += e['importe']
+    r2 = 3
+    for k in sorted(tot_m):
+        pend = round(tot_m[k] - cont_m[k], 2)
+        bg = EX if abs(pend) < 0.01 else PE
+        _W(wg, r2, 6, f"{k[1]:02d}/{k[0]}", bg=bg, fnt=_Ft(size=9), aln=_Al("center"), brd=_Bd())
+        _W(wg, r2, 7, k[2], bg=bg, fnt=_Ft(size=8), aln=_Al("left"), brd=_Bd())
+        _W(wg, r2, 8, round(tot_m[k], 2), bg=bg, fnt=_Ft(size=9), aln=_Al("right"), fmt=NUM, brd=_Bd())
+        _W(wg, r2, 9, round(cont_m[k], 2), bg=bg, fnt=_Ft(size=9), aln=_Al("right"), fmt=NUM, brd=_Bd())
+        _W(wg, r2, 10, pend, bg=bg, fnt=_Ft(True, size=9), aln=_Al("right"), fmt=NUM, brd=_Bd())
+        r2 += 1
     row += 1
     _W(wg, row, 1, 'TOTALES', bg=H2, fnt=_Ft(True, 'FFFFFF', 9), aln=_Al(), span=4); row += 1
     for tipo, tot in sorted(tot_g.items(), key=lambda x: x[1]):
