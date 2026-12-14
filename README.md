@@ -79,3 +79,27 @@ archivo necesita vivir en un storage persistente (no en el filesystem
 efímero del contenedor) — por ejemplo un Azure Blob, o una base de datos
 simple (SQLite en un volumen persistente, o una tabla en SharePoint/Excel
 Online vía Microsoft Graph si querés mantenerlo 100% dentro de M365).
+
+
+## Motor v2 — garantías y pruebas
+
+- **Cero cruces falsos:** ante la duda (varios candidatos compatibles en SAP o banco, importes redondos
+  sin CUIT ni nombre, DP con más de una combinación posible) el motor NO cruza: deja la partida como
+  `MULTIPLES`/`DP_MULTIPLES` con el candidato sugerido para que decida el operador.
+- **Resultado repetible:** el motor ordena las partidas de forma canónica; el mismo par de archivos da
+  siempre el mismo resultado, sin importar el orden de las filas.
+- **Cuadro de conciliación completo:** incluye gastos bancarios no contabilizados y las partidas MÚLTIPLES.
+- **Trazabilidad:** cada cruce tiene un ID (`C0001`…) que aparece en CRUCES, MAYOR y EXTRACTO del Excel.
+- **Causa probable:** cada partida pendiente trae una explicación (cheque en tránsito, cobro no registrado,
+  importe igual fuera de fecha, signo contrario, etc.).
+- **Lectura robusta:** columnas por nombre de encabezado, encoding (UTF-8/cp1252/UTF-16) y formato de fecha
+  (día/mes o mes/día) detectados automáticamente; la app avisa qué leyó de cada archivo.
+- Por ahora solo hay perfil validado para **Credicoop**; ICBC y Galicia quedan para cuando haya extractos de muestra.
+
+### Tests
+
+```bash
+pip install pytest
+python -m pytest tests -q
+```
+`tests/test_precision.py` simula ~820 pares SAP/banco con verdad conocida y verifica 0 cruces falsos.

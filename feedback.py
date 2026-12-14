@@ -23,7 +23,7 @@ def _ensure_dir():
 
 
 def registrar_correccion(tipo, sap_key=None, bco_key=None, sap_desc='',
-                          bco_desc='', motivo_operador='', usuario=''):
+                          bco_desc='', motivo_operador='', usuario='', bco_keys=None):
     """
     Guarda una corrección hecha por el operador.
 
@@ -37,6 +37,7 @@ def registrar_correccion(tipo, sap_key=None, bco_key=None, sap_desc='',
         'tipo': tipo,
         'sap_key': sap_key,
         'bco_key': bco_key,
+        'bco_keys': bco_keys,
         'sap_desc': sap_desc,
         'bco_desc': bco_desc,
         'motivo_operador': motivo_operador,
@@ -78,7 +79,7 @@ def reglas_desde_feedback():
     for r in registros:
         if r['tipo'] == 'cruce_manual' and r.get('sap_key') and r.get('bco_key'):
             cruces_manuales.append({
-                'sap_key': r['sap_key'], 'bco_key': r['bco_key'],
+                'sap_key': r['sap_key'], 'bco_key': r['bco_key'], 'bco_keys': r.get('bco_keys'),
                 'motivo_operador': r.get('motivo_operador', ''),
             })
         elif r['tipo'] == 'sin_cruce_confirmado' and r.get('sap_key'):
@@ -86,7 +87,12 @@ def reglas_desde_feedback():
                 'sap_key': r['sap_key'],
                 'motivo_operador': r.get('motivo_operador', ''),
             })
-    return {'cruces_manuales': cruces_manuales, 'sin_cruce_confirmados': sin_cruce_confirmados}
+    # Un cruce marcado como incorrecto no se vuelve a proponer automáticamente
+    pares_bloqueados = [{'sap_key': r['sap_key'], 'bco_key': r['bco_key']}
+                        for r in registros
+                        if r['tipo'] == 'cruce_incorrecto' and r.get('sap_key') and r.get('bco_key')]
+    return {'cruces_manuales': cruces_manuales, 'sin_cruce_confirmados': sin_cruce_confirmados,
+            'pares_bloqueados': pares_bloqueados}
 
 
 def resumen_feedback_pendiente_revision():

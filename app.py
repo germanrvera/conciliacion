@@ -142,8 +142,10 @@ with tab_cargar:
     if st.button("🔄 Hacer conciliación", type="primary",
                   disabled=not (archivo_mayor and archivo_extracto)):
         with st.spinner("Cruzando movimientos..."):
-            mayor    = motor.leer_mayor(archivo_mayor)
-            extracto = motor.leer_extracto(archivo_extracto)
+            avisos_lectura = []
+            mayor    = motor.leer_mayor(archivo_mayor, avisos=avisos_lectura)
+            archivo_extracto.seek(0)
+            extracto = motor.leer_extracto(archivo_extracto, banco='Credicoop', avisos=avisos_lectura)
             # Agregar partidas abiertas de períodos anteriores
             pend_sap = hist.cargar_pendientes_sap()
             pend_bco = hist.cargar_pendientes_bco()
@@ -157,6 +159,7 @@ with tab_cargar:
                 cruces_historicos=historico,
             )
             resultado['_diag_dp']   = motor.diagnostico_dp(mayor_completo, extracto_completo)
+            resultado['_avisos']    = avisos_lectura
             resultado['_pend_sap']  = len(pend_sap)
             resultado['_pend_bco']  = len(pend_bco)
             resultado['_mayor_base'] = mayor
@@ -189,6 +192,18 @@ with tab_resultado:
                 f"**{r.get('_pend_bco',0)} movimientos banco** de períodos anteriores."
             )
 
+        for a in r.get('_avisos', []):
+            if 'leídos' in a:
+                st.caption(a)
+            else:
+                st.warning(a)
+        stt = r.get('stats')
+        if stt:
+            k1, k2, k3 = st.columns(3)
+            k1.metric("SAP conciliado", f"{stt['sap_pct']}%", f"{stt['sap_conciliado']}/{stt['sap_total']}", delta_color="off")
+            k2.metric("Banco conciliado", f"{stt['bco_pct']}%", f"{stt['bco_conciliado']}/{stt['bco_total']}", delta_color="off")
+            k3.metric("Partidas pendientes", f"{stt['sap_pendientes']} SAP / {stt['bco_pendientes']} banco")
+
         dif = r['dif']
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Saldo banco", f"${r['SALDO_BCO']:,.2f}")
@@ -196,11 +211,12 @@ with tab_resultado:
         c3.metric("Diferencia conciliada", f"${dif:,.2f}",
                    delta="✓ Cierra" if abs(dif) < 1 else "⚠ Revisar", delta_color="off")
         total_cruzado = sum(v for k, v in r['niveles'].items()
-                             if k not in ('REVERSION', 'CANCELACION', 'SIN_CRUCE_CONFIRMADO'))
+                             if k not in ('REVERSION', 'CANCELACION', 'SIN_CRUCE_CONFIRMADO', 'MULTIPLES', 'DP_MULTIPLES'))
         c4.metric("Cruzados automáticamente", total_cruzado)
 
         st.divider()
-        niveles = r['niveles']
+        niveles = dict(r['niveles'])
+        niveles['MULTIPLES'] = niveles.get('MULTIPLES', 0) + niveles.get('DP_MULTIPLES', 0)
         cols = st.columns(7)
         etiquetas = [
             ('HISTORICO', '📂 Historial'), ('EXACTO', '✅ Exacto'), ('FECHA', '📅 Fecha'),
@@ -244,7 +260,7 @@ with tab_resultado:
                     if s['idx'] not in r['cruces']:
                         continue
                     info = r['cruces'][s['idx']]
-                    if info['nivel'] in ('REVERSION', 'CANCELACION', 'HISTORICO'):
+                    if info['nivel'] in ('REVERSION', 'CANCELACION', 'HISTORICO', 'MULTIPLES', 'DP_MULTIPLES'):
                         continue
                     bco = info.get('bco')
                     cruces_a_guardar.append({
@@ -305,6 +321,7 @@ with tab_resultado:
                 ("Saldo Mayor SAP",                          _saldo_sap),
                 ("(+) Créditos banco no contabilizados",     _cr_nc),
                 ("(+) Débitos banco no contabilizados",      _db_nc),
+                ("(+) Gastos bancarios no contabilizados",   r.get('gastos_nc_total', 0.0)),
                 ("= **Saldo ajustado libros**",              _sc_sap),
             ]
             df_sap = pd.DataFrame(rows_sap, columns=["Concepto", "Importe"])
@@ -326,7 +343,7 @@ with tab_resultado:
                 continue
             info = r['cruces'][s['idx']]
             nivel = info['nivel']
-            if nivel in ('REVERSION', 'CANCELACION', 'SIN_CRUCE_CONFIRMADO'):
+            if nivel in ('REVERSION', 'CANCELACION', 'SIN_CRUCE_CONFIRMADO', 'MULTIPLES', 'DP_MULTIPLES'):
                 continue
             bco = info.get('bco')
             bco_list = info.get('bco_list') or ([bco] if bco else [])
@@ -336,6 +353,7 @@ with tab_resultado:
             bco_imp    = sum(e['importe'] for e in bco_list) if bco_list else 0
             dif_imp = round(s['importe'] - bco_imp, 2)
             cruces_tabla.append({
+                'ID':             info.get('id', ''),
                 'Nivel':          nivel,
                 'Nº SAP':         s['ndoc'],
                 'Fecha SAP':      s['fecha'],
@@ -362,7 +380,7 @@ with tab_resultado:
             df_show = df_cruces[df_cruces['Nivel'].isin(filtro_nivel)]
             if solo_dif:
                 df_show = df_show[df_show['Diferencia'].abs() > 1.0]
-            st.dataframe(df_show, use_container_width=True, hide_index=True)
+            st.dataframe(df_show, width='stretch', hide_index=True)
 
             # Totales de control
             tot_sap = df_show['Importe SAP'].sum()
@@ -397,14 +415,14 @@ with tab_resultado:
 
         with sub1:
             mult = [(s, r['cruces'][s['idx']]) for s in r['mayor']
-                    if s['idx'] in r['cruces'] and r['cruces'][s['idx']]['nivel'] == 'MULTIPLES']
+                    if s['idx'] in r['cruces'] and r['cruces'][s['idx']]['nivel'] in ('MULTIPLES', 'DP_MULTIPLES')]
             if mult:
                 df = pd.DataFrame([{
                     'Nº SAP': s['ndoc'], 'Fecha': s['fecha'],
                     'Descripción': s['nombre'] or s['comentario'],
                     'Importe': s['importe'], 'Motivo': info['motivo'],
                 } for s, info in mult])
-                st.dataframe(df, use_container_width=True, hide_index=True)
+                st.dataframe(df, width='stretch', hide_index=True)
             else:
                 st.success("No hay casos múltiples pendientes.")
 
@@ -421,14 +439,15 @@ with tab_resultado:
                         'Nº SAP': s['ndoc'],
                         'Origen': s.get('periodo_origen', ''),
                         'Fecha': s['fecha'],
-                        'Vcto': s.get('fecha_vcto', '') or '',
+                        'Vcto': s.get('fecha_vcto') or None,
                         'Días': dias,
                         'Descripción': (s['nombre'] or s['comentario'])[:45],
                         'Importe': s['importe'],
+                        'Causa probable': r.get('causas_sap', {}).get(s['idx'], ''),
                         'Nota': nota,
                     })
                 filas.sort(key=lambda x: x['Días'], reverse=True)
-                st.dataframe(pd.DataFrame(filas), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(filas), width='stretch', hide_index=True)
 
                 st.markdown("**Agregar nota a una partida SAP**")
                 opciones_sap = {
@@ -461,10 +480,11 @@ with tab_resultado:
                         'Tipo': 'Débito' if e['importe'] < 0 else 'Crédito',
                         'Importe': e['importe'],
                         'Concepto': e['concepto'][:50],
+                        'Causa probable': r.get('causas_bco', {}).get(e['idx'], ''),
                         'Nota': nota,
                     })
                 filas.sort(key=lambda x: x['Días'], reverse=True)
-                st.dataframe(pd.DataFrame(filas), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(filas), width='stretch', hide_index=True)
 
                 st.markdown("**Agregar nota a un movimiento banco**")
                 opciones_bco = {
@@ -501,7 +521,7 @@ with tab_corregir:
         # ── A. Resolver MÚLTIPLES: asignar manualmente o confirmar sin cruce ──
         st.markdown("### 1. Casos MÚLTIPLES sin decidir")
         mult = [(s, r['cruces'][s['idx']]) for s in r['mayor']
-                if s['idx'] in r['cruces'] and r['cruces'][s['idx']]['nivel'] == 'MULTIPLES']
+                if s['idx'] in r['cruces'] and r['cruces'][s['idx']]['nivel'] in ('MULTIPLES', 'DP_MULTIPLES')]
 
         if not mult:
             st.success("No hay MÚLTIPLES pendientes de decisión.")
@@ -509,8 +529,26 @@ with tab_corregir:
             with st.expander(f"{s['ndoc']} · {s['fecha']} · ${s['importe']:,.2f} · {s['nombre'] or s['comentario']}"):
                 st.caption(info['motivo'])
                 imp_abs = round(abs(s['importe']), 2)
-                candidatos = [e for e in r['extracto']
-                              if not e['gasto'] and abs(abs(e['importe']) - imp_abs) < 1.0]
+                if info['nivel'] == 'DP_MULTIPLES':
+                    combos = info.get('candidatos', [])
+                    opc_dp = {" + ".join(f"{e['fecha']:%d/%m} ${e['importe']:,.2f}" for e in c): c for c in combos}
+                    el_dp = st.selectbox("¿Qué combinación de acreditaciones es la correcta?",
+                                          ["-- elegir --"] + list(opc_dp), key=f"seldp_{s['idx']}")
+                    mot_dp = st.text_input("¿Por qué? (queda registrado)", key=f"motdp_{s['idx']}")
+                    if st.button("✅ Confirmar combinación", key=f"btn_dp_{s['idx']}", disabled=el_dp == "-- elegir --"):
+                        c = opc_dp[el_dp]
+                        fb.registrar_correccion(
+                            tipo='cruce_manual', sap_key=r['sap_key_fn'](s),
+                            bco_key=r['bco_key_fn'](c[0]), bco_keys=[r['bco_key_fn'](e) for e in c],
+                            sap_desc=s['nombre'] or s['comentario'], bco_desc=f"{len(c)} acreditaciones",
+                            motivo_operador=mot_dp, usuario=usuario)
+                        st.success("Guardado. Se aplicará en la próxima conciliación.")
+                    candidatos = []
+                else:
+                    candidatos = [e for e in info.get('candidatos', [])
+                                  if (e['importe'] > 0) == (s['importe'] > 0)] or \
+                                 [e for e in r['extracto']
+                                  if not e['gasto'] and abs(abs(e['importe']) - imp_abs) < 1.0]
                 if candidatos:
                     opciones = {f"{e['fecha']} · ${e['importe']:,.2f} · {e['concepto'][:60]}": e
                                 for e in candidatos}
@@ -548,9 +586,10 @@ with tab_corregir:
         st.caption("Si ves un EXACTO/FECHA/DP mal hecho, marcalo acá para que se revise la regla.")
         cruces_reales = [(s, r['cruces'][s['idx']]) for s in r['mayor']
                           if s['idx'] in r['cruces']
-                          and r['cruces'][s['idx']]['nivel'] not in ('REVERSION', 'CANCELACION', 'SIN_CRUCE_CONFIRMADO')]
+                          and r['cruces'][s['idx']]['nivel'] not in ('REVERSION', 'CANCELACION', 'SIN_CRUCE_CONFIRMADO',
+                                                                       'MULTIPLES', 'DP_MULTIPLES')]
         if cruces_reales:
-            opciones_c = {f"{s['ndoc']} · {s['fecha']} · ${s['importe']:,.2f} · {info['nivel']}": (s, info)
+            opciones_c = {f"{info.get('id', '')} · {s['ndoc']} · {s['fecha']} · ${s['importe']:,.2f} · {info['nivel']}": (s, info)
                           for s, info in cruces_reales}
             elegido_c = st.selectbox("Elegí el cruce a marcar como incorrecto",
                                       options=["-- elegir --"] + list(opciones_c.keys()))
