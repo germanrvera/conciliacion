@@ -129,3 +129,8 @@ queda en feedback y el cuadro se recalcula al instante, sin volver a subir los a
   "Hacer conciliación" si algo es claramente erróneo (archivo vacío o períodos que no se superponen). Las diferencias de fechas o de saldos
   iniciales se avisan sin bloquear. Lógica en `previa.py` (testeada en `tests/test_previa.py`).
 - Barra de progreso de 3 pasos y, en "Cerrar período", un resumen de lo que se arrastra al mes siguiente (abiertas SAP/banco, múltiples sin resolver, gastos sin contabilizar).
+
+## Tablero, muestreo y deshacer
+- Resultado → "Tablero": pendientes SAP/banco por antigüedad y gastos bancarios sin contabilizar por mes (`tablero.py`).
+- Corregir → 2b: muestra reproducible de cruces de nivel FECHA para control; lo marcado como incorrecto se bloquea y se recalcula al instante.
+- Corregir → 2c: historial de correcciones con "Deshacer". El feedback es de solo agregado: deshacer registra una anulación (`tipo: anulacion`), no borra.

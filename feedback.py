@@ -64,6 +64,22 @@ def cargar_feedback():
     return registros
 
 
+def deshacer(timestamp, usuario=''):
+    """Anula una corrección anterior sin borrar nada (el archivo es de solo agregado, queda trazabilidad)."""
+    _ensure_dir()
+    reg = {'timestamp': datetime.now().isoformat(), 'tipo': 'anulacion', 'anula': timestamp, 'usuario': usuario}
+    with open(FEEDBACK_FILE, 'a', encoding='utf-8') as f:
+        f.write(json.dumps(reg, ensure_ascii=False) + '\n')
+    return reg
+
+
+def cargar_feedback_activo():
+    """Correcciones vigentes: sin las anuladas ni los registros de anulación."""
+    todos = cargar_feedback()
+    anuladas = {r.get('anula') for r in todos if r.get('tipo') == 'anulacion'}
+    return [r for r in todos if r.get('tipo') != 'anulacion' and r['timestamp'] not in anuladas]
+
+
 def reglas_desde_feedback():
     """
     Convierte el feedback acumulado en las reglas que motor.py puede
@@ -73,7 +89,7 @@ def reglas_desde_feedback():
     no se aplican automáticamente porque pueden requerir una regla más
     general, no solo ese caso puntual.
     """
-    registros = cargar_feedback()
+    registros = cargar_feedback_activo()
     cruces_manuales = []
     sin_cruce_confirmados = []
     for r in registros:
@@ -102,5 +118,5 @@ def resumen_feedback_pendiente_revision():
     'cruce_incorrecto' o 'patron_nuevo', que señalan algo que el motor
     hizo mal o un caso que no sabía manejar.
     """
-    registros = cargar_feedback()
+    registros = cargar_feedback_activo()
     return [r for r in registros if r['tipo'] in ('cruce_incorrecto', 'patron_nuevo')]

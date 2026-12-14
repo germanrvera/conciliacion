@@ -31,6 +31,7 @@ import historial as hist
 import notas as nt
 import revision as rv
 import previa
+import tablero as tb
 from datetime import date as _date_cls
 
 st.set_page_config(page_title="Conciliación Bancaria WLG", layout="wide", page_icon="🏦")
@@ -308,6 +309,26 @@ with tab_resultado:
                 st.code(r['_diag_dp'])
 
         st.divider()
+
+        # ── Tablero de control ─────────────────────────────────────────
+        with st.expander("📈 Tablero: antigüedad de pendientes y gastos por mes", expanded=False):
+            _corte = r.get('fecha_corte') or max(s['fecha'] for s in r['mayor'])
+            ta, tb2 = st.columns(2)
+            with ta:
+                st.markdown("**Pendientes SAP por antigüedad**")
+                st.dataframe(pd.DataFrame(tb.antiguedad(r['sin_sap'], _corte)), hide_index=True, width='stretch')
+            with tb2:
+                st.markdown("**Pendientes banco por antigüedad**")
+                st.dataframe(pd.DataFrame(tb.antiguedad(r['sin_bco'], _corte)), hide_index=True, width='stretch')
+            _g = tb.gastos_por_mes(r['gastos_nc'])
+            if _g:
+                st.markdown("**Gastos bancarios sin contabilizar, por mes**")
+                _gd = pd.DataFrame(_g).pivot_table(index='mes', columns='tipo', values='importe', aggfunc='sum', fill_value=0)
+                st.bar_chart(_gd.abs())
+                _gd['Total'] = _gd.sum(axis=1)
+                st.dataframe(_gd.round(2), width='stretch')
+            else:
+                st.caption("No hay gastos bancarios sin contabilizar.")
 
         # ── Cerrar período ─────────────────────────────────────────────
         with st.expander("💾 Cerrar período — guardar cruces en el historial", expanded=False):
@@ -749,6 +770,47 @@ with tab_corregir:
 
         st.divider()
 
+        # ── B2. Control por muestreo de cruces por fecha ───────────────
+        st.markdown("### 2b. Control por muestreo (cruces por fecha)")
+        _muestra, _total_f = tb.muestra_fecha(r, n=15)
+        st.caption(f"Hay {_total_f} cruces con mismo importe y fecha distinta. Revisá una muestra fija de {len(_muestra)}; "
+                   "si alguno está mal, marcalo y el motor no vuelve a proponer ese par.")
+        if _muestra:
+            _dfm = pd.DataFrame([{ 'ID': f['id'], 'Importe': f['importe'], 'SAP': f['sap_fecha'].strftime('%d/%m/%Y'),
+                                   'Banco': f['bco_fecha'].strftime('%d/%m/%Y'), 'Días': f['dias'],
+                                   'Detalle SAP': f['sap'], 'Detalle banco': f['banco']} for f in _muestra])
+            _sel = st.dataframe(_dfm, hide_index=True, width='stretch', on_select='rerun',
+                                selection_mode='multi-row', key='tabla_muestra')
+            _rows = _sel.selection.rows if _sel and _sel.selection else []
+            if _rows and st.button(f"🚩 Marcar {len(_rows)} como incorrectos", key='btn_muestra_mal'):
+                for i in _rows:
+                    f = _muestra[i]
+                    fb.registrar_correccion(tipo='cruce_incorrecto', sap_key=f['sap_key'], bco_key=f['bco_key'],
+                                            sap_desc=f['sap_desc'], bco_desc=f['bco_desc'],
+                                            motivo_operador='Marcado en control por muestreo', usuario=usuario)
+                _recalcular()
+                st.rerun()
+
+        st.divider()
+
+        # ── B3. Historial de correcciones y deshacer ───────────────────
+        st.markdown("### 2c. Historial de correcciones (deshacer)")
+        _act = list(reversed(fb.cargar_feedback_activo()))[:30]
+        if not _act:
+            st.caption("Todavía no hay correcciones vigentes.")
+        else:
+            st.caption("Últimas correcciones vigentes. Deshacer no borra nada: queda registrada la anulación.")
+            for _i, _c in enumerate(_act):
+                _cols = st.columns([5, 1])
+                _cols[0].write(f"`{_c['timestamp'][:16]}` · {_c.get('usuario') or '—'} · **{_c['tipo']}** · "
+                               f"{(_c.get('sap_desc') or _c.get('motivo_operador') or '')[:70]}")
+                if _c['tipo'] != 'patron_nuevo' and _cols[1].button("↩️ Deshacer", key=f"undo_{_i}_{_c['timestamp']}"):
+                    fb.deshacer(_c['timestamp'], usuario=usuario)
+                    _recalcular()
+                    st.rerun()
+
+        st.divider()
+
         # ── C. Patrón nuevo / comentario libre ─────────────────────────
         st.markdown("### 3. Reportar un patrón nuevo")
         st.caption("Por ejemplo: un tipo de gasto bancario que no se detectó, un proveedor con lógica especial, etc.")
@@ -793,7 +855,7 @@ with st.sidebar:
     authenticator.logout("Cerrar sesión", "sidebar")
     st.divider()
     st.header("📋 Feedback acumulado")
-    registros = fb.cargar_feedback()
+    registros = fb.cargar_feedback_activo()
     st.metric("Total de correcciones registradas", len(registros))
     pendiente_revision = fb.resumen_feedback_pendiente_revision()
     st.metric("Pendientes de revisar (patrones/errores)", len(pendiente_revision))
