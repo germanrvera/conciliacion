@@ -79,3 +79,58 @@ archivo necesita vivir en un storage persistente (no en el filesystem
 efímero del contenedor) — por ejemplo un Azure Blob, o una base de datos
 simple (SQLite en un volumen persistente, o una tabla en SharePoint/Excel
 Online vía Microsoft Graph si querés mantenerlo 100% dentro de M365).
+
+
+## Motor v2 — garantías y pruebas
+
+- **Cero cruces falsos:** ante la duda (varios candidatos compatibles en SAP o banco, importes redondos
+  sin CUIT ni nombre, DP con más de una combinación posible) el motor NO cruza: deja la partida como
+  `MULTIPLES`/`DP_MULTIPLES` con el candidato sugerido para que decida el operador.
+- **Resultado repetible:** el motor ordena las partidas de forma canónica; el mismo par de archivos da
+  siempre el mismo resultado, sin importar el orden de las filas.
+- **Cuadro de conciliación completo:** incluye gastos bancarios no contabilizados y las partidas MÚLTIPLES.
+- **Trazabilidad:** cada cruce tiene un ID (`C0001`…) que aparece en CRUCES, MAYOR y EXTRACTO del Excel.
+- **Causa probable:** cada partida pendiente trae una explicación (cheque en tránsito, cobro no registrado,
+  importe igual fuera de fecha, signo contrario, etc.).
+- **Lectura robusta:** columnas por nombre de encabezado, encoding (UTF-8/cp1252/UTF-16) y formato de fecha
+  (día/mes o mes/día) detectados automáticamente; la app avisa qué leyó de cada archivo.
+- Por ahora solo hay perfil validado para **Credicoop**; ICBC y Galicia quedan para cuando haya extractos de muestra.
+
+### Tests
+
+```bash
+pip install pytest
+python -m pytest tests -q
+```
+`tests/test_precision.py` simula ~820 pares SAP/banco con verdad conocida y verifica 0 cruces falsos.
+
+
+### Archivos .xlsx y datos reales (v2.1)
+- La app acepta el Mayor y el extracto en **.csv o .xlsx** (formato real de SAP B1 y de Credicoop: importes
+  como texto "1.234,56 ARS" o "(1.234,56)", fechas mezcladas, encabezados desalineados).
+- **Anulaciones de SAP:** "(Anulación) - N" se aparea con el asiento original (Nº de transacción N) y ninguno
+  de los dos va al banco. También se anulan compensaciones internas AS/TT/PC del mismo día.
+- **Gastos bancarios:** un asiento (p. ej. PP "BANCO CREDICOOP") se cruza con el tramo de días y los tipos de
+  gasto que suman exacto al centavo, solo si la solución es única. La solapa GASTOS BANCARIOS trae un resumen
+  mensual de lo contabilizado y lo pendiente.
+- **Cuotas recurrentes:** misma partida y mismo importe repetidos se aparean por orden de fecha (nivel SECUENCIA).
+- **CUIT o nombre coincidente:** se admite hasta 60 días fuera de la tolerancia habitual del concepto.
+- **Corte de fecha:** se concilia hasta el último día común; el saldo del banco se recalcula a esa fecha.
+- **Saldos iniciales:** la diferencia que ya traían el banco y el Mayor al abrir se muestra aparte.
+
+### Pantalla de revisión de MÚLTIPLES (pestaña Corregir)
+Tabla con categoría (traspasos propios, sueldos, impuestos/ARCA, cobros, pagos), candidato sugerido y días de
+diferencia. Filtros por categoría, tipo, mes, texto y días; selección múltiple; aceptar el sugerido o marcar
+"sin contraparte" en lote; detalle de una fila para elegir otro movimiento; exportación a Excel. Cada decisión
+queda en feedback y el cuadro se recalcula al instante, sin volver a subir los archivos.
+
+## Asistente de carga y resumen de cierre
+- Al subir los dos archivos se muestra qué se leyó (movimientos, rango de fechas, saldos iniciales, día de corte) y se bloquea
+  "Hacer conciliación" si algo es claramente erróneo (archivo vacío o períodos que no se superponen). Las diferencias de fechas o de saldos
+  iniciales se avisan sin bloquear. Lógica en `previa.py` (testeada en `tests/test_previa.py`).
+- Barra de progreso de 3 pasos y, en "Cerrar período", un resumen de lo que se arrastra al mes siguiente (abiertas SAP/banco, múltiples sin resolver, gastos sin contabilizar).
+
+## Tablero, muestreo y deshacer
+- Resultado → "Tablero": pendientes SAP/banco por antigüedad y gastos bancarios sin contabilizar por mes (`tablero.py`).
+- Corregir → 2b: muestra reproducible de cruces de nivel FECHA para control; lo marcado como incorrecto se bloquea y se recalcula al instante.
+- Corregir → 2c: historial de correcciones con "Deshacer". El feedback es de solo agregado: deshacer registra una anulación (`tipo: anulacion`), no borra.
